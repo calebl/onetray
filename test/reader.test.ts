@@ -1,0 +1,211 @@
+/**
+ * The Basecamp source's rules (docs/onetray.md "The Basecamp source"), ported from basecamp-mate's
+ * docs/notifications.md and tests/test_notifications.py: cursors per notification, a thread read per changed
+ * notification, the first read at the notification's anchor, the owner's own entries read past, a failed read
+ * keeping the cursor.
+ */
+import { beforeEach, describe, expect, it } from "vitest";
+import { BasecampApi } from "../src/basecamp/api";
+import { parseReading, readSeat, type Seat, type SeatState } from "../src/basecamp/reader";
+import { htmlToText } from "../src/util";
+import { ACCOUNT, AGENT, APP, CLIENT, comment, FakeBasecamp, HREF, JANE, line, MENTION_OWNER, note, OWNER, PROJECT } from "./fake-basecamp";
+
+const seat: Seat = { accountId: ACCOUNT, name: "Honcho Design", href: HREF, appHref: APP, personId: OWNER.id, personSgid: "sgid-owner" };
+const opts = { agentEmails: ["agent@example.com"] };
+
+let bc: FakeBasecamp;
+let state: SeatState;
+
+async function read(budget = 40) {
+  const api = new BasecampApi("tok", "onetray-test (test@example.com)", budget, bc.fetch);
+  const r = await readSeat(api, seat, state, opts);
+  state = r.state;
+  return r;
+}
+
+function threadCalls() {
+  return bc.calls.filter((c) => c.includes("/comments.json") || c.includes("/lines.json"));
+}
+
+beforeEach(() => {
+  bc = new FakeBasecamp();
+  state = {};
+});
+
+describe("parseReading", () => {
+  it("takes bucket and thread from subscription_url and the anchor from readable_identifier", () => {
+    expect(parseReading(note(5, { thread: 40, anchor: 41 }))).toEqual({ bucket: String(PROJECT), thread: 40, anchor: 41, path: "todos" });
+    expect(parseReading(note(6, { thread: 77, anchor: 9, path: "chats", section: "chats" })).path).toBe("chats");
+    expect(parseReading(note(7, { path: "circles", section: "pings" })).path).toBe("circles");
+  });
+});
+
+describe("the first read", () => {
+  it("seeds read notifications and lists unread ones, one item per unread comment from the anchor on", async () => {
+    bc.reads = [note(1, { thread: 10, unread: false })];
+    bc.unreads = [note(2, { thread: 20, anchor: 22 }), note(3, { type: "Assignment", thread: 30, path: "todos", title: "Ship the deck" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(22, { parent: 20, content: "<p>first unread</p>" }), comment(23, { parent: 20, who: OWNER }), comment(24, { parent: 20 })]);
+    const r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22", "comment:24", "reading:3:2026-12-10T10:00:01.000Z"]);
+    expect(r.items[0]).toMatchObject({ kind: "comment", text: "first unread", authorName: "Jane Doe", authorRole: "team", accountLabel: "Honcho Design" });
+    expect(r.items[2]).toMatchObject({ kind: "assignment", kindLabel: "assigned you", title: "Ship the deck" });
+    expect(threadCalls()).toHaveLength(1); // the read notification's thread is not read
+    expect(state.readings).toEqual({ "1": "2026-12-10T10:00:01.000Z", "2": "2026-12-10T10:00:01.000Z", "3": "2026-12-10T10:00:01.000Z" });
+    expect(state.threads).toEqual({ [`${PROJECT}:20`]: 24 });
+    expect(r.notes).toContain("1 read notification(s) seeded, not listed");
+  });
+
+  it("starts at when the notification became unread when it names no comment", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: null, at: "2026-12-10T10:00:00.000Z" })];
+    bc.setComments(20, [
+      comment(21, { parent: 20, at: "2026-12-09T08:00:00.000Z" }), // history
+      comment(22, { parent: 20, at: "2026-12-10T09:59:30.000Z" }), // within the 60-second slack
+    ]);
+    const r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22"]);
+  });
+});
+
+describe("later reads", () => {
+  beforeEach(async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    await read();
+    bc.calls = [];
+  });
+
+  it("read nothing again for an unchanged notification", async () => {
+    const r = await read();
+    expect(r.items).toEqual([]);
+    expect(threadCalls()).toEqual([]);
+  });
+
+  it("list only the new comments when the notification moves", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(25, { parent: 20, who: CLIENT }), comment(26, { parent: 20, who: AGENT })]);
+    const r = await read();
+    expect(r.items.map((i) => [i.externalKey, i.authorRole])).toEqual([
+      ["comment:25", "client"],
+      ["comment:26", "agent"],
+    ]);
+    expect(state.threads![`${PROJECT}:20`]).toBe(26);
+  });
+
+  it("a mention notification names a comment already listed: the same key, now a mention", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21 }), note(3, { type: "Mention", section: "mentions", thread: 20, anchor: 21, at: "2026-12-10T11:00:00.000Z" })];
+    const r = await read();
+    expect(r.items.map((i) => [i.externalKey, i.kind])).toEqual([["comment:21", "mention"]]);
+  });
+
+  it("a comment that @mentions the owner is a mention", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(27, { parent: 20, content: `<div>${MENTION_OWNER} can you look?</div>` })]);
+    const r = await read();
+    expect(r.items).toHaveLength(1);
+    expect(r.items[0]).toMatchObject({ externalKey: "comment:27", kind: "mention", kindLabel: "mentioned you", text: "@Owner can you look?" });
+  });
+
+  it("a failed thread read keeps the notification's cursor and the next read retries", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(28, { parent: 20 })]);
+    bc.fail.add("/recordings/20/comments.json");
+    let r = await read();
+    expect(r.items).toEqual([]);
+    expect(r.failed[0]).toContain("HTTP 500");
+    expect(state.readings!["2"]).toBe("2026-12-10T10:00:01.000Z");
+    bc.fail.clear();
+    r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:28"]);
+  });
+
+  it("a notification the owner read in Basecamp still lists new comments, but nothing else", async () => {
+    bc.unreads = [];
+    bc.reads = [note(2, { thread: 20, anchor: 21, unread: false, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 })]);
+    let r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:29"]);
+    bc.reads = [note(2, { thread: 20, anchor: 21, unread: false, at: "2026-12-10T12:00:00.000Z" })];
+    r = await read();
+    expect(r.items).toEqual([]); // no fallback item for a read notification
+  });
+});
+
+describe("chats and Pings", () => {
+  it("lists each new Campfire line by someone else, newest pages followed only as far as the cursor", async () => {
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 102, path: "chats", section: "chats", title: "Campfire" })];
+    bc.setLines(77, [line(101), line(102), line(103, { who: OWNER }), line(104, { content: "<div>ship it?</div>" })]);
+    let r = await read();
+    expect(r.items.map((i) => [i.externalKey, i.kind, i.title])).toEqual([
+      ["line:102", "chat", "Campfire"],
+      ["line:104", "chat", "Campfire"],
+    ]);
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 105, path: "chats", section: "chats", at: "2026-12-10T11:00:00.000Z" })];
+    bc.setLines(77, [101, 102, 103, 104, 105, 106, 107].map((id) => line(id)));
+    bc.pageSize = 2;
+    bc.calls = [];
+    r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["line:105", "line:106", "line:107"]);
+    expect(threadCalls()).toHaveLength(2); // page 1 (107, 106), then page 2 (105, 104) reaches the cursor
+  });
+
+  it("a Ping line is a ping", async () => {
+    bc.unreads = [note(6, { type: "Chat", thread: 88, anchor: 201, path: "circles", section: "pings", bucket: 555, title: "Jane Doe" })];
+    bc.setLines(88, [line(201, { chat: 88 })], 555);
+    const r = await read();
+    expect(r.items[0]).toMatchObject({ externalKey: "line:201", kind: "ping", kindLabel: "wrote in a Ping", containerId: "555" });
+  });
+});
+
+describe("limits and edges", () => {
+  it("Basecamp's own notifications are ignored", async () => {
+    bc.unreads = [note(1, { type: "BoostReport" }), note(2, { type: "Bulletin" }), note(3, { type: "Onboarding" })];
+    const r = await read();
+    expect(r.items).toEqual([]);
+  });
+
+  it("an unread notification whose thread shows nothing new is still listed once", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 99 })];
+    bc.setComments(20, []); // the comment was removed
+    let r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["reading:2:2026-12-10T10:00:01.000Z"]);
+    r = await read();
+    expect(r.items).toEqual([]);
+  });
+
+  it("stops reading threads when the request budget runs low and leaves the rest for the next read", async () => {
+    bc.unreads = [1, 2, 3, 4].map((n) => note(n, { thread: 10 * n, anchor: 10 * n + 1 }));
+    for (const n of [1, 2, 3, 4]) bc.setComments(10 * n, [comment(10 * n + 1, { parent: 10 * n })]);
+    let r = await read(5); // readings, then 2 threads, then fewer than the 3-request reserve remain
+    expect(r.items).toHaveLength(2);
+    expect(r.pending).toBe(2);
+    expect(Object.keys(state.readings!)).toHaveLength(2);
+    r = await read(40);
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:31", "comment:41"]);
+  });
+
+  it("reads every page of a long thread", async () => {
+    bc.pageSize = 2;
+    bc.unreads = [note(2, { thread: 20, anchor: 25 })];
+    bc.setComments(20, [21, 22, 23, 24, 25].map((id) => comment(id, { parent: 20 })));
+    const r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:25"]);
+  });
+
+  it("sends Basecamp a User-Agent", async () => {
+    bc.unreads = [];
+    await expect(read()).resolves.toBeTruthy(); // the fake answers 400 without one
+  });
+
+  it("people outside the team and agent seats are labelled", async () => {
+    bc.unreads = [note(1, { type: "Assignment", who: AGENT }), note(2, { type: "Assignment", who: CLIENT, thread: 2 }), note(3, { type: "Assignment", who: JANE, thread: 3 })];
+    const r = await read();
+    expect(r.items.map((i) => i.authorRole)).toEqual(["agent", "client", "team"]);
+  });
+});
+
+describe("htmlToText", () => {
+  it("renders rich text as text, never HTML", () => {
+    expect(htmlToText("<div>Hi <strong>there</strong><br>next &amp; last</div><ul><li>a</li><li>b</li></ul>")).toBe("Hi there\nnext & last\n- a\n- b");
+    expect(htmlToText(`<p>${MENTION_OWNER} look</p><script>alert(1)</script>`)).toBe("@Owner look\nalert(1)");
+  });
+});

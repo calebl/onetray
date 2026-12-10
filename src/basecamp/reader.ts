@@ -1,0 +1,274 @@
+/**
+ * The Basecamp source: one read of the owner's /my/readings.json per seat (Basecamp account), and for each
+ * notification whose cursor moved, one read of the thread it points at, turning it into items.
+ * The rules are basecamp-mate's (docs/notifications.md), translated to the REST API; docs/onetray.md
+ * ("The Basecamp source") states them for onetray.
+ *
+ * This module is pure apart from the API calls it is given: it returns the items and the new cursors, and
+ * the caller saves the items first and the cursors after (save, then advance).
+ */
+import type { AuthorRole, NewItem } from "../items";
+import { history, htmlToText, oneLine } from "../util";
+import { BudgetSpent, type BasecampApi } from "./api";
+import type { BcComment, BcPerson, BcReading } from "./types";
+
+/** One Basecamp account inside the owner's grant, with the owner's person there. */
+export interface Seat {
+  accountId: number;
+  name: string;
+  href: string;
+  appHref: string;
+  personId: number;
+  personSgid?: string | null;
+}
+
+/** What the poller keeps per seat between reads. */
+export interface SeatState {
+  /** notification id -> its cursor (when it last became unread, else when it changed) */
+  readings?: Record<string, string>;
+  /** "<bucket>:<recording>" -> the newest comment or line id read there */
+  threads?: Record<string, number>;
+  readAt?: string;
+}
+
+export interface SeatRead {
+  items: NewItem[];
+  state: SeatState;
+  notes: string[];
+  /** notifications left for the next read (request budget spent or a thread read failed) */
+  pending: number;
+  failed: string[];
+}
+
+/** Basecamp's own notifications, never the owner's input (basecamp-mate ignores them too). */
+const QUIET = new Set(["BoostReport", "Bulletin", "Onboarding"]);
+
+/** A notification's cursor: when it last became unread (new activity), else when it changed. */
+export function stamp(r: BcReading): string {
+  return r.unread_at || r.updated_at || r.created_at || "";
+}
+
+export interface Where {
+  bucket: string | null;
+  thread: number | null;
+  anchor: number | null;
+  path: string | null;
+}
+
+/** Where a notification points: the bucket and thread from subscription_url, the anchor from readable_identifier. */
+export function parseReading(r: BcReading): Where {
+  const m = /\/buckets\/(\d+)\/recordings\/(\d+)\//.exec(r.subscription_url ?? "");
+  let anchor: number | null = null;
+  const ident = r.readable_identifier ?? "";
+  try {
+    const gid = atob(ident + "=".repeat((4 - (ident.length % 4)) % 4));
+    const a = /^gid:\/\/bc3\/Recording\/(\d+)$/.exec(gid);
+    if (a) anchor = Number(a[1]);
+  } catch {
+    anchor = null;
+  }
+  if (anchor === null) {
+    const f = /(?:#__recording_|@)(\d+)$/.exec(r.app_url ?? "");
+    if (f) anchor = Number(f[1]);
+  }
+  const p = /basecamp(?:api)?\.com\/\d+\/(?:buckets\/\d+\/(?:card_tables\/)?)?([a-z_]+)/.exec(r.app_url ?? "");
+  return { bucket: m ? m[1]! : null, thread: m ? Number(m[2]) : null, anchor, path: p ? p[1]! : null };
+}
+
+const READING_KINDS: Record<string, [string, string]> = {
+  Assignment: ["assignment", "assigned you"],
+  Completion: ["completion", "completed"],
+  Reminder: ["checkin", "asked you (check-in)"],
+  Mention: ["mention", "mentioned you"],
+  Comment: ["comment", "commented"],
+  Chat: ["chat", "wrote in chat"],
+  Message: ["message", "posted a message"],
+  Document: ["document", "posted a document"],
+  Upload: ["upload", "uploaded a file"],
+  Todo: ["todo", "added a to-do"],
+  "Kanban::Card": ["card", "updated a card"],
+  "Question::Answer": ["checkin-answer", "answered a check-in"],
+  Event: ["event", "updated"],
+};
+
+export interface ReadOptions {
+  agentEmails: string[];
+  /** Thread reads stop when fewer requests than this remain; the rest wait for the next read. */
+  reserve?: number;
+}
+
+function role(p: BcPerson | undefined, agents: string[]): AuthorRole {
+  if (!p) return "unknown";
+  if (p.email_address && agents.includes(p.email_address.toLowerCase())) return "agent";
+  if (p.client) return "client";
+  return "team";
+}
+
+export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, opts: ReadOptions): Promise<SeatRead> {
+  const reserve = opts.reserve ?? 3;
+  const data = await api.readings(seat.href); // a failed read throws: nothing moves, the next read retries
+  const byId = new Map<number, BcReading>();
+  for (const r of data.reads ?? []) byId.set(r.id, r);
+  for (const r of data.unreads ?? []) byId.set(r.id, r); // unread wins when both list it
+  const readings = [...byId.values()].sort((a, b) => stamp(a).localeCompare(stamp(b)) || a.id - b.id);
+
+  const cursors = state.readings ?? {};
+  const threads: Record<string, number> = { ...(state.threads ?? {}) };
+  const next: Record<string, string> = {};
+  const items: NewItem[] = [];
+  const notes: string[] = [];
+  const failed: string[] = [];
+  const cache = new Map<string, BcComment[]>();
+  let pending = 0;
+  let seeded = 0;
+
+  const person = (p: BcPerson | undefined) => ({
+    authorId: p?.id != null ? String(p.id) : null,
+    authorName: p?.name ?? null,
+    authorEmail: p?.email_address ?? null,
+    authorRole: role(p, opts.agentEmails),
+  });
+  const own = (p: BcPerson | undefined) => p?.id === seat.personId;
+  const mentionsOwner = (html: string | undefined) =>
+    !!seat.personSgid && !!html && html.includes(`sgid="${seat.personSgid}"`) && html.includes("vnd.basecamp.mention");
+  const threadKey = (w: Where, r: BcReading) => `basecamp:${seat.accountId}:${w.bucket ?? "-"}:${w.thread ?? r.id}`;
+
+  const readingItem = (r: BcReading, w: Where): NewItem => {
+    const [kind, kindLabel] = READING_KINDS[r.type ?? ""] ?? ["notification", "notified you"];
+    const text = htmlToText(r.content_excerpt ?? "");
+    return {
+      externalKey: `reading:${r.id}:${stamp(r)}`,
+      kind,
+      kindLabel,
+      accountLabel: seat.name,
+      ...person(r.creator),
+      title: oneLine(r.title || text || "(untitled)"),
+      text,
+      url: r.app_url ?? null,
+      containerId: w.bucket,
+      containerName: r.bucket_name ?? null,
+      threadKey: threadKey(w, r),
+      createdAt: stamp(r),
+    };
+  };
+
+  const entryItem = (
+    r: BcReading,
+    w: Where,
+    c: BcComment,
+    what: "comment" | "line",
+    kind: string,
+    kindLabel: string,
+  ): NewItem => {
+    const text = htmlToText(c.content ?? "");
+    return {
+      externalKey: `${what}:${c.id}`,
+      kind,
+      kindLabel,
+      accountLabel: seat.name,
+      ...person(c.creator),
+      title: oneLine(what === "comment" ? c.parent?.title || r.title || text : r.title || text || "(chat)"),
+      text,
+      url: c.app_url ?? r.app_url ?? null,
+      containerId: w.bucket,
+      containerName: c.bucket?.name ?? r.bucket_name ?? null,
+      threadKey: threadKey(w, r),
+      createdAt: c.created_at,
+    };
+  };
+
+  /**
+   * The thread's new comments (or a chat's new lines) since its cursor, one item each; the owner's own are
+   * read past, never listed. A thread's first read starts at the notification's first unread entry (its
+   * anchor) or, when it names none, at when it became unread. A notification that names an entry the
+   * cursor already passed (a late @mention) lists that entry again: its key makes it the same item.
+   */
+  const readThread = async (r: BcReading, w: Where, chat: boolean, unread: boolean): Promise<NewItem[]> => {
+    const key = `${w.bucket}:${w.thread}`;
+    const cursor = threads[key];
+    const anchored = w.anchor !== null && w.anchor !== w.thread;
+    const mentioned = new Set<number>();
+    if (anchored && (r.type === "Mention" || r.section === "mentions")) mentioned.add(w.anchor!);
+    let start = cursor ?? 0;
+    let since: string | null = null;
+    if (cursor === undefined) {
+      if (anchored) start = w.anchor! - 1;
+      else since = r.unread_at ?? null;
+    }
+    let entries = cache.get(key);
+    if (!entries) {
+      entries = chat
+        ? await api.lines(seat.href, w.bucket!, w.thread!, cursor ?? (anchored ? w.anchor! - 1 : null))
+        : await api.comments(seat.href, w.bucket!, w.thread!);
+      cache.set(key, entries);
+    }
+    const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);
+    if (cursor === undefined && !unread) {
+      threads[key] = newest; // a read notification's thread with no cursor: its history, seeded
+      return [];
+    }
+    const ping = r.section === "pings" || w.path === "circles";
+    const out: NewItem[] = [];
+    for (const c of entries) {
+      const late = c.id <= start && mentioned.has(c.id);
+      if (c.id <= start && !late) continue;
+      if (!late && since && history(c.created_at, since)) continue; // there before the notification
+      if (own(c.creator)) continue;
+      const mention = mentioned.has(c.id) || mentionsOwner(c.content);
+      const [kind, label] = mention
+        ? ["mention", "mentioned you"]
+        : chat
+          ? ping
+            ? ["ping", "wrote in a Ping"]
+            : ["chat", "wrote in chat"]
+          : ["comment", "commented"];
+      out.push(entryItem(r, w, c, chat ? "line" : "comment", kind, label));
+    }
+    threads[key] = Math.max(cursor ?? 0, newest, start);
+    // An unread notification whose thread shows nothing new (a removed comment, an edit) is still listed once.
+    if (out.length === 0 && unread && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
+    return out;
+  };
+
+  for (const r of readings) {
+    const id = String(r.id);
+    const s = stamp(r);
+    const prev = cursors[id];
+    const unread = !!r.unread_at;
+    if (QUIET.has(r.type ?? "") || prev === s) {
+      next[id] = s;
+      continue;
+    }
+    if (prev === undefined && !unread) {
+      next[id] = s; // a read notification never seen: history (the first read, or one that fell out and came back)
+      seeded++;
+      continue;
+    }
+    const w = parseReading(r);
+    const chat = r.section === "chats" || r.section === "pings" || w.path === "chats" || w.path === "circles";
+    const thread = !!w.bucket && w.thread !== null && (chat || r.type === "Comment" || r.type === "Mention" ||
+      (w.anchor !== null && w.anchor !== w.thread));
+    if (!thread) {
+      // A notification about the recording itself (an assignment, a new message, a check-in): one item while unread.
+      if (unread) items.push(readingItem(r, w));
+      next[id] = s;
+      continue;
+    }
+    if (api.remaining() < reserve) {
+      if (prev !== undefined) next[id] = prev;
+      pending++;
+      continue;
+    }
+    try {
+      items.push(...(await readThread(r, w, chat, unread)));
+      next[id] = s;
+    } catch (e) {
+      if (prev !== undefined) next[id] = prev; // a failed read keeps the cursor: the next read retries
+      pending++;
+      if (!(e instanceof BudgetSpent)) failed.push(`${w.bucket}:${w.thread}: ${(e as Error).message}`);
+    }
+  }
+  if (seeded) notes.push(`${seeded} read notification(s) seeded, not listed`);
+  if (pending) notes.push(`${pending} notification(s) left for the next read`);
+  return { items, state: { readings: next, threads, readAt: new Date().toISOString() }, notes, pending, failed };
+}

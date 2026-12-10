@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="robots" content="noindex" />
+    <title>onetray</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <header class="bar" id="bar">
+        <div class="bar-top">
+          <a class="brand" href="/" data-nav>onetray</a>
+          <nav class="views" id="views" aria-label="Views">
+            <a href="/" data-nav data-view="open">Open <span class="n" data-count="open"></span></a>
+            <a href="/deferred" data-nav data-view="deferred">Deferred <span class="n" data-count="deferred"></span></a>
+            <a href="/processed" data-nav data-view="processed">Processed <span class="n" data-count="processed"></span></a>
+          </nav>
+          <a class="accounts-link" href="/accounts" data-nav data-view="accounts" title="Accounts and status">Accounts<span class="dot" id="acct-dot" hidden></span></a>
+        </div>
+        <div class="bar-tools" id="tools">
+          <select id="source" aria-label="Source">
+            <option value="">All sources</option>
+            <option value="basecamp">Basecamp</option>
+          </select>
+          <input id="q" type="search" placeholder="Search  ( / )" autocomplete="off" enterkeyhint="search" aria-label="Search" />
+          <button type="button" class="ghost" id="help-btn" title="Keyboard shortcuts (?)">?</button>
+        </div>
+      </header>
+      <main id="main" tabindex="-1">
+        <div id="banner" class="banner" hidden></div>
+        <ol id="list" class="list" aria-live="polite"></ol>
+        <div id="empty" class="empty" hidden></div>
+        <section id="accounts" class="accounts" hidden></section>
+      </main>
+    </div>
+    <dialog id="help">
+      <h2>Keyboard</h2>
+      <dl>
+        <dt>j / k</dt><dd>next / previous</dd>
+        <dt>Enter</dt><dd>expand or collapse</dd>
+        <dt>o</dt><dd>open where it lives</dd>
+        <dt>d</dt><dd>done</dd>
+        <dt>s</dt><dd>defer to tomorrow 9:00</dd>
+        <dt>x</dt><dd>drop</dd>
+        <dt>m</dt><dd>mute this thread</dd>
+        <dt>u</dt><dd>undo (Processed, Deferred)</dd>
+        <dt>1 / 2 / 3</dt><dd>Open / Deferred / Processed</dd>
+        <dt>/</dt><dd>search</dd>
+      </dl>
+      <form method="dialog"><button>Close</button></form>
+    </dialog>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

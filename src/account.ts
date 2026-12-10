@@ -1,0 +1,287 @@
+/**
+ * AccountPoller: one Durable Object per connected sign-in (one Basecamp grant), named by the account id.
+ * It alone holds the account's tokens (sealed with TOKEN_KEY) and its cursors, and it alone reads the
+ * account, one read at a time, on its own alarm. A webhook only moves the alarm sooner; the alarm never
+ * depends on a webhook, and the cron re-arms an alarm that was lost.
+ *
+ * Every read: refresh the token when it is near expiry, check the grant still resolves to the person who
+ * connected it (the identity check), read each seat, save its items to D1, and only then advance its cursors.
+ */
+import { DurableObject } from "cloudflare:workers";
+import { BasecampApi, BasecampError, BudgetSpent } from "./basecamp/api";
+import { refreshToken } from "./basecamp/oauth";
+import { readSeat, type Seat, type SeatState } from "./basecamp/reader";
+import type { BcToken } from "./basecamp/types";
+import { seal, unseal } from "./crypto";
+import { insertItems, setAccountStatus } from "./db";
+import type { Env } from "./env";
+import { csv } from "./util";
+
+export const POLL_MS = 30_000;
+const RETRY_MS = 60_000;
+const REFRESH_BEFORE_MS = 2 * 24 * 3600 * 1000;
+const IDENTITY_EVERY_MS = 3600 * 1000;
+/** Requests one read may make: inside the Workers Free limit of 50 subrequests, with room for D1 and a refresh. */
+export const READ_BUDGET = 40;
+
+interface Grant {
+  access: string;
+  refresh: string | null;
+  expiresAt: number;
+}
+
+export interface Meta {
+  accountId: string;
+  identityId: string;
+  identityName: string | null;
+  identityEmail: string | null;
+  seats: Seat[];
+  checkedAt: number;
+  lastReadAt: number | null;
+  halted: string | null;
+  lastCause: string | null;
+  notes: string[];
+  webhooks: Record<string, number>;
+}
+
+export interface ConnectInput {
+  accountId: string;
+  token: BcToken;
+  identityId: string;
+  identityName: string | null;
+  identityEmail: string | null;
+  seats: Seat[];
+}
+
+export interface PollerStatus {
+  connected: boolean;
+  seats: string[];
+  lastReadAt: string | null;
+  halted: string | null;
+  notes: string[];
+  nextReadAt: string | null;
+  webhooks: number;
+}
+
+export class AccountPoller extends DurableObject<Env> {
+  private async meta(): Promise<Meta | undefined> {
+    return this.ctx.storage.get<Meta>("meta");
+  }
+
+  private async grant(): Promise<Grant> {
+    const sealed = await this.ctx.storage.get<string>("grant");
+    if (!sealed) throw new Error("no grant stored");
+    return JSON.parse(await unseal(this.env.TOKEN_KEY, sealed)) as Grant;
+  }
+
+  private async saveGrant(token: BcToken, previousRefresh: string | null = null): Promise<Grant> {
+    const g: Grant = {
+      access: token.access_token,
+      refresh: token.refresh_token ?? previousRefresh,
+      expiresAt: Date.now() + (token.expires_in ?? 14 * 24 * 3600) * 1000,
+    };
+    await this.ctx.storage.put("grant", await seal(this.env.TOKEN_KEY, JSON.stringify(g)));
+    return g;
+  }
+
+  /** Store a fresh grant (sign-in or sign-in again) and read at once. Cursors of seats still in the grant are kept. */
+  async signIn(input: ConnectInput): Promise<void> {
+    const old = await this.meta();
+    await this.saveGrant(input.token);
+    const meta: Meta = {
+      accountId: input.accountId,
+      identityId: input.identityId,
+      identityName: input.identityName,
+      identityEmail: input.identityEmail,
+      seats: input.seats,
+      checkedAt: Date.now(),
+      lastReadAt: old?.lastReadAt ?? null,
+      halted: null,
+      lastCause: null,
+      notes: [],
+      webhooks: old?.webhooks ?? {},
+    };
+    await this.ctx.storage.put("meta", meta);
+    await this.ctx.storage.setAlarm(Date.now() + 500);
+  }
+
+  /** A webhook or the owner asked for a read now: move the alarm sooner, at most one read per 5 seconds. */
+  async wake(): Promise<boolean> {
+    const meta = await this.meta();
+    if (!meta || meta.halted) return false;
+    const soon = Math.max(Date.now() + 1000, (meta.lastReadAt ?? 0) + 5000);
+    const at = await this.ctx.storage.getAlarm();
+    if (at === null || at > soon) await this.ctx.storage.setAlarm(soon);
+    return true;
+  }
+
+  /** The cron's repair: a connected, unhalted account with no alarm gets one. */
+  async ensureAlarm(): Promise<boolean> {
+    const meta = await this.meta();
+    if (!meta || meta.halted) return false;
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+      return true;
+    }
+    return false;
+  }
+
+  async status(): Promise<PollerStatus> {
+    const meta = await this.meta();
+    const at = await this.ctx.storage.getAlarm();
+    return {
+      connected: !!meta,
+      seats: meta?.seats.map((s) => s.name) ?? [],
+      lastReadAt: meta?.lastReadAt ? new Date(meta.lastReadAt).toISOString() : null,
+      halted: meta?.halted ?? null,
+      notes: meta?.notes ?? [],
+      nextReadAt: at ? new Date(at).toISOString() : null,
+      webhooks: Object.keys(meta?.webhooks ?? {}).length,
+    };
+  }
+
+  /** Forget the grant and the cursors. Items and the ledger stay in D1. */
+  async disconnect(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+
+  override async alarm(): Promise<void> {
+    const next = await this.read();
+    if (next !== null) await this.ctx.storage.setAlarm(Date.now() + next);
+  }
+
+  /** One read of every seat. Returns ms until the next read, or null to stop (halted or not connected). */
+  async read(): Promise<number | null> {
+    const meta = await this.meta();
+    if (!meta || meta.halted) return null;
+    const db = this.env.DB;
+    const id = meta.accountId;
+    let grant: Grant;
+    try {
+      grant = await this.grant();
+    } catch (e) {
+      return this.fail(meta, "error", `stored grant unreadable (${(e as Error).message}); sign in again`, null);
+    }
+    try {
+      if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) {
+        grant = await this.saveGrant(await refreshToken(this.env, grant.refresh), grant.refresh);
+        meta.checkedAt = 0; // a new token: check who it is now
+      }
+      const api = new BasecampApi(grant.access, this.env.USER_AGENT, READ_BUDGET);
+      if (Date.now() - meta.checkedAt > IDENTITY_EVERY_MS) {
+        const auth = await api.authorization();
+        if (String(auth.identity?.id) !== meta.identityId) {
+          const who = auth.identity?.email_address ?? String(auth.identity?.id);
+          return this.halt(meta, `this sign-in now resolves to ${who}, not ${meta.identityEmail ?? meta.identityId}; sign in again`);
+        }
+        meta.checkedAt = Date.now();
+      }
+      const notes: string[] = [];
+      let pending = 0;
+      for (const seat of meta.seats) {
+        const me = await api.profile(seat.href); // the per-read identity check, per Basecamp account
+        if (me.id !== seat.personId) {
+          return this.halt(meta, `${seat.name}: this sign-in now reads as person ${me.id} (${me.name ?? "?"}), not ${seat.personId}; sign in again`);
+        }
+        const key = `seat:${seat.accountId}`;
+        const state = (await this.ctx.storage.get<SeatState>(key)) ?? {};
+        const res = await readSeat(api, seat, state, { agentEmails: csv(this.env.AGENT_EMAILS) });
+        const ins = await insertItems(db, id, "basecamp", res.items); // save first ...
+        await this.ctx.storage.put(key, res.state); // ... then advance
+        pending += res.pending;
+        notes.push(...res.notes.map((n) => `${seat.name}: ${n}`), ...res.failed.map((f) => `${seat.name}: thread ${f}`));
+        if (ins.added || ins.skipped) console.log(`${id} ${seat.name}: ${ins.added} item(s) added, ${ins.skipped} skipped by mute rules`);
+      }
+      meta.lastReadAt = Date.now();
+      meta.notes = notes;
+      if (meta.lastCause) console.log(`${id}: reading again (was: ${meta.lastCause})`);
+      meta.lastCause = null;
+      await this.ctx.storage.put("meta", meta);
+      await setAccountStatus(db, id, "ok", notes.length ? notes.join("; ").slice(0, 500) : null);
+      return pending > 0 ? 10_000 : POLL_MS;
+    } catch (e) {
+      if (e instanceof BasecampError && e.status === 401) {
+        if (grant.refresh && !meta.lastCause?.startsWith("401")) {
+          try {
+            await this.saveGrant(await refreshToken(this.env, grant.refresh), grant.refresh);
+            meta.checkedAt = 0;
+            return this.fail(meta, "error", "401: token refreshed, reading again", 2000);
+          } catch {
+            /* fall through: sign in again */
+          }
+        }
+        return this.halt(meta, "Basecamp refused the sign-in (401); sign in again");
+      }
+      if (e instanceof BasecampError && e.status === 429) {
+        return this.fail(meta, "error", "rate limited by Basecamp (429)", Math.max(e.retryAfter ?? 30, 10) * 1000);
+      }
+      if (e instanceof BudgetSpent) return this.fail(meta, "error", "request budget spent before the read finished", 10_000);
+      return this.fail(meta, "error", (e as Error).message.slice(0, 300), RETRY_MS);
+    }
+  }
+
+  /** A failed read keeps every cursor; the cause is logged once, not every read. */
+  private async fail(meta: Meta, status: string, cause: string, retryMs: number | null): Promise<number | null> {
+    if (meta.lastCause !== cause) console.log(`${meta.accountId}: read failed: ${cause}`);
+    meta.lastCause = cause;
+    await this.ctx.storage.put("meta", meta);
+    await setAccountStatus(this.env.DB, meta.accountId, status, cause);
+    return retryMs;
+  }
+
+  /** The grant no longer reads as the owner who connected it: do nothing until they sign in again. */
+  private async halt(meta: Meta, why: string): Promise<null> {
+    console.log(`${meta.accountId}: halted: ${why}`);
+    meta.halted = why;
+    meta.lastCause = why;
+    await this.ctx.storage.put("meta", meta);
+    await setAccountStatus(this.env.DB, meta.accountId, "reauth", why);
+    return null;
+  }
+
+  /**
+   * The owner's explicit request to register a Basecamp webhook on each project they are in, as wake signals
+   * to `payloadUrl`. Never automatic. Each call does what the request budget allows; call again for the rest.
+   */
+  async registerWebhooks(payloadUrl: string): Promise<{ added: number; present: number; refused: number; left: number }> {
+    const meta = await this.meta();
+    if (!meta || meta.halted) throw new Error("account is not connected");
+    const api = new BasecampApi((await this.grant()).access, this.env.USER_AGENT, 45);
+    const out = { added: 0, present: 0, refused: 0, left: 0 };
+    for (const seat of meta.seats) {
+      const projects = await api.projects(seat.href);
+      for (const p of projects) {
+        const key = `${seat.accountId}:${p.id}`;
+        if (meta.webhooks[key]) {
+          out.present++;
+          continue;
+        }
+        if (api.remaining() < 2) {
+          out.left++;
+          continue;
+        }
+        try {
+          const hooks = await api.webhooks(seat.href, p.id);
+          const had = hooks.find((h) => h.payload_url === payloadUrl);
+          if (had) {
+            meta.webhooks[key] = had.id;
+            out.present++;
+          } else {
+            meta.webhooks[key] = (await api.createWebhook(seat.href, p.id, payloadUrl)).id;
+            out.added++;
+          }
+        } catch (e) {
+          if (e instanceof BasecampError && (e.status === 403 || e.status === 404)) out.refused++;
+          else throw e;
+        }
+      }
+    }
+    await this.ctx.storage.put("meta", meta);
+    return out;
+  }
+}
+
+export function pollerStub(env: Env, accountId: string): DurableObjectStub<AccountPoller> {
+  return env.ACCOUNT.get(env.ACCOUNT.idFromName(accountId));
+}

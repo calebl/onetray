@@ -1,0 +1,182 @@
+# onetray: the contract
+
+onetray is one person's single tray. Every notification from every account the owner connects
+lands in one list, labelled with where it came from, to be processed. It is not a team
+platform: there is one user, no sharing, no per-platform trays, no trays for agents, and no
+delegation. In this version the owner acts where the notification lives: each item links
+back to its source, and the owner marks it done on return.
+
+This document is the contract the code keeps. Phase 1 implements it for Basecamp; later
+sources (GitHub, Gmail, Slack) fill the same item, ledger and identity contracts.
+
+## The hard line
+
+onetray holds only grants the owner made with their own account on each platform. It never
+holds a company-level token, and it never reads or posts for anyone else.
+
+- Every read first checks that the grant still resolves to the person who connected it (the
+  identity check below). A grant that resolves to anyone else makes that account do nothing:
+  no read, no item, no write, and a "sign in again" status on the Accounts page.
+- An agent's seat (an email listed in `AGENT_EMAILS`, such as firstmate's Basecamp person) can
+  never be connected. Items written by an agent seat are labelled "your agent".
+- Tokens are sealed with AES-GCM under `TOKEN_KEY` and stored only in the account's own Durable
+  Object. They never reach D1, logs, the screen or the API; status says "connected" or not.
+- In phase 1 onetray writes nothing to Basecamp, with one exception the owner must ask for
+  explicitly: registering per-project wake webhooks (see "Webhooks").
+
+## Items
+
+An item is one notification that reached one of the owner's own seats, or one new comment or
+chat line a notification pointed at. Every item carries:
+
+| Field | Meaning |
+| --- | --- |
+| `source` | `basecamp` (later `github`, `gmail`, `slack`): shown as a mark on the row |
+| `account_id`, `account_label` | the connected sign-in, and the account it arrived on (a Basecamp account name) |
+| `kind`, `kind_label` | what happened, in words: `mention` "mentioned you", `comment` "commented", `chat` "wrote in chat", `ping` "wrote in a Ping", `assignment` "assigned you", `completion` "completed", `checkin` "asked you (check-in)", and the notification kinds below |
+| `author_*` | who: id, name, email, and `author_role`: `agent` (an `AGENT_EMAILS` seat), `client` (the source says they are outside the team), `team`, or `unknown` |
+| `title`, `text` | one line, and the full text as fetched, rendered as text and never as HTML |
+| `url` | the deep link back to where it lives |
+| `container_id`, `container_name` | the project (later a repo, a channel, a mail label) |
+| `thread_key` | `<source>:<account>:<container>:<thread>`; used by "mute this thread" and by grouping |
+| `created_at` | the source's time; the list is ordered by it, oldest first, never by arrival |
+| `received_at` | when onetray stored it |
+| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<when it became unread>` |
+| `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
+| `user_id` | the owner (`owner`) for every row today, so a second user later is a row and an Access policy, not a migration |
+
+The screen shows one list with Open, Deferred and Processed, a source filter and search. The
+row shows the source mark, who, what, when and one line; expanding it shows the full text,
+where it came from, and the verbs.
+
+## Verbs and the ledger
+
+The ledger is append-only: every event is a new line, nothing is edited or deleted, and an
+item's outcome is its last line. Every line carries `user_id`, `item_id` and `at` (UTC).
+
+| Verb | What it does | Ledger |
+| --- | --- | --- |
+| (arrival) | the item is stored | `received` |
+| Open | opens `url` in a new tab; on return the row offers Done | none (Open alone settles nothing) |
+| Done | the owner handled it where it lives | `done`, `via: source` (later `via: reply`) |
+| Defer | hides it until a date; it reopens then | `deferred`, `until`; then `reopened`, `via: defer` |
+| Drop | not for the owner, with an optional reason | `dismissed`, `reason` |
+| Mute | from the item: this thread, this sender, or this project | `muted` with the `rule_id`; each open item the rule matches, and each later arrival it matches, gets `skipped` with the `rule_id` |
+| Undo | back to Open | `reopened`, `via: undo`; undoing a mute also ends its rule (`unmuted`) and reopens the items that rule skipped whose last line is still that skip (`reopened`, `via: unmute`) |
+
+Rules are made from an item only; there is no free-text rule editor. Keyboard: `j`/`k` move,
+Enter expands, `o` opens, `d` done, `s` defer to tomorrow 9:00, `x` drop, `m` mute the thread,
+`u` undo, `1`/`2`/`3` switch views, `/` searches.
+
+Reserved for later: `delegated` (hand an item to firstmate, pulled by a local poller with its
+own token, never pushed into the home machine) and `grouped` / `ungrouped` (grouping).
+
+## Reliability
+
+| Guarantee | How |
+| --- | --- |
+| Catch-up: everything that arrived while onetray was down or a webhook was dropped reaches the tray once | each account's poller keeps its cursors and reads on its own alarm; a webhook only moves the alarm sooner, and the cron re-arms a lost alarm |
+| No duplicates | `items` is unique on `(account_id, external_key)`; a replayed read inserts nothing, and the poller is single-threaded per account |
+| Order | listed by the source's `created_at`, never by arrival |
+| Nothing fails silently | a failed read keeps every cursor, records the cause on the account (shown on the Accounts page, logged once per cause), and retries; a read that ran out of its request budget leaves the rest for the next read |
+| Crash window | save, then advance: a read's items are written to D1 in one transaction before its cursors move in the poller's storage, so an eviction between the two replays the read and inserts nothing new |
+
+## Per-source identity check
+
+| Source | Sign-in | Identity check on every read |
+| --- | --- | --- |
+| Basecamp (phase 1) | OAuth 2 at Launchpad, the owner's own account | `GET /my/profile.json` per Basecamp account must return the person id recorded at sign-in; Launchpad's `GET /authorization.json` identity id is checked at sign-in, after every token refresh and hourly |
+| GitHub (later) | OAuth App user token (only an OAuth App or classic PAT can read notifications) | `GET /user` login |
+| Gmail (later) | Personal-mode OAuth client | `users.getProfile` `emailAddress` |
+| Slack (later) | user token (`authed_user`) per workspace | `auth.test` user id equals `authed_user.id` |
+
+A mismatch halts the account (status `reauth`): it reads nothing until the owner signs in again.
+A refused token (401) is refreshed once; if that fails too, the account halts the same way.
+
+## The Basecamp source
+
+Ported from basecamp-mate's designs (`docs/notifications.md`, `docs/records.md`,
+`docs/relay-ledger.md`, `docs/safety-bounds.md`), behaviour not code, and translated to the
+documented Basecamp 5 REST endpoints.
+
+**One read** per Basecamp account in the grant, every 30 seconds, as the owner:
+`GET /my/readings.json`, "the same data that powers the sidebar notifications in Basecamp"
+(`unreads`, capped at 100 by Basecamp, and the first page of `reads`). Each notification has a
+cursor: when it last became unread (`unread_at`), else when it changed.
+
+- **First sight.** A read notification never seen before is history: its cursor is seeded and
+  nothing is listed. An unread one never seen before is listed. So the first read after signing
+  in lists what is unread now, and replays nothing already read.
+- **Unchanged** notifications read nothing more.
+- **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
+  Ping) runs one read of that thread, and every new comment or line becomes its own item. Each
+  thread keeps its own cursor (the newest comment or line id read there). A thread's first read
+  starts at the notification's first unread entry (its `readable_identifier`), or, when it names
+  none, at when it became unread (with basecamp-mate's 60-second slack). The owner's own comments
+  and lines are read past and never listed.
+- **Mentions.** A comment or line that @mentions the owner, or one a mention notification names,
+  is a `mention`. A mention notification for a comment already listed lists it again under the
+  same key, which upgrades the stored item to a mention instead of adding a second one.
+- **Comments are read in full**: every page, following Basecamp's `Link` headers (basecamp-mate's
+  "`--all`" rule). Chat lines are read newest first, following pages only until the thread's
+  cursor is reached.
+- **A notification about the recording itself** (an assignment, a completion, a new message, a
+  check-in reminder) is one item while it is unread, keyed by its id and `unread_at`, so it is
+  listed again only when Basecamp marks it unread again.
+- **An unread notification whose thread shows nothing new** (a removed comment) is still listed
+  once as itself, so a notification is never lost.
+- **A notification the owner already read in Basecamp** before onetray saw it still lists the
+  new comments and lines of its thread, but nothing else (no notification-level item).
+- **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
+  the owner's own things, and bubble-ups (Basecamp's "bubble up later").
+- **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
+  it; a failed readings read changes nothing.
+- **Limits:** one read makes at most 40 requests (inside Workers Free's 50 subrequests and
+  Basecamp's 50 requests per 10 seconds); notifications past that wait for the next read, 10
+  seconds later. A 429 waits for `Retry-After`.
+- **No writes.** onetray does not mark notifications read in Basecamp in phase 1: the cursor,
+  never the read flag, decides what is new, so the owner reading in Basecamp loses nothing.
+
+### Webhooks
+
+Basecamp webhooks are per project, unsigned, and do not cover Campfire, so they are never a
+source of items. On the owner's explicit request (Accounts, "Register wake webhooks"), onetray
+registers one per project the owner can add webhooks to, pointing at
+`/hooks/basecamp/<account id>/<random path segment>`. A delivery to that path only wakes the
+account's poller (at most one read per 5 seconds); the payload is never read. Any other path
+answers 404. A missed webhook costs latency, never an item.
+
+## Storage
+
+D1 (`migrations/0001_init.sql`):
+
+- `users`: the owner, with the email Access signs in as.
+- `accounts`: one row per connected sign-in, with its status (`ok`, `reauth`, `error`,
+  `disconnected`), the cause in one line, the last good read, and the webhook path. No token.
+- `items` and `ledger`: as above.
+- `rules`: mute rules, made from an item, with `active` and `ended_at`.
+- Grouping inputs, filled from the first item so grouping later needs no re-import: `links`
+  (every URL in the text and the item's own link, normalised to host and path, plus references
+  such as `owner/repo#123`, Basecamp recording ids and commit SHAs), `people` (author and later
+  participants as `(source, id, name, email)`), `mail_ids` (for email's `Message-ID` chains),
+  `identities` (the owner's map of one human across sources), `groups`, and `items.group_id`.
+- `oauth_states`: one row per sign-in started, consumed by its callback within 10 minutes.
+
+The poller's Durable Object storage (one per sign-in, named by the account id): the sealed
+grant, the seats (each Basecamp account with the owner's person id there), the notification
+cursors and thread cursors per seat, and the registered webhook ids.
+
+## Hosting
+
+One Worker at `onetray.app`: static assets for the screen; `/api/*` (the tray), `/oauth/*`
+(sign-in) and `/hooks/*` (wake-ups) run the Worker first. D1 holds the rows; the `AccountPoller`
+Durable Object (SQLite-backed) is each account's poller; a cron every 5 minutes re-arms lost
+alarms and reopens deferred items whose date came.
+
+Cloudflare Access protects the site; the Worker also verifies the Access JWT itself (RS256
+against the team's keys, issuer, audience, expiry) and requires its email to equal
+`OWNER_EMAIL`. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
+`/hooks/*` must bypass Access (Basecamp cannot sign in) and is checked by its random path
+segment. Writes to `/api/*` must be JSON and same-origin.
+
+Deployment and the owner's one-time steps: [deploy.md](deploy.md).

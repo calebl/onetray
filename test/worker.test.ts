@@ -1,0 +1,298 @@
+/**
+ * The Worker end to end, inside workerd: the Access gate, Basecamp sign-in, the poller's reads (save then
+ * advance, the identity check, refresh), webhook wake-ups and the cron sweep. Basecamp and Access's signing keys
+ * are fakes; nothing reaches the network.
+ */
+import { createScheduledController, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pollerStub, type AccountPoller } from "../src/account";
+import worker from "../src/index";
+import { base64url } from "../src/util";
+import { comment, FakeBasecamp, IDENTITY, note, OWNER } from "./fake-basecamp";
+import { resetDb } from "./reset";
+
+const ORIGIN = "https://onetray.app";
+const ACCOUNT_ID = `basecamp-${IDENTITY.id}`;
+
+let bc: FakeBasecamp;
+let keys: CryptoKeyPair;
+let jwk: JsonWebKey & { kid: string };
+
+async function jwt(claims: Record<string, unknown>): Promise<string> {
+  const enc = (o: unknown) => base64url(new TextEncoder().encode(JSON.stringify(o)));
+  const head = enc({ alg: "RS256", kid: jwk.kid, typ: "JWT" });
+  const body = enc({ iss: "https://team.example.com", aud: ["test-aud"], email: "owner@example.com", exp: Math.floor(Date.now() / 1000) + 600, ...claims });
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(`${head}.${body}`));
+  return `${head}.${body}.${base64url(new Uint8Array(sig))}`;
+}
+
+async function call(path: string, init: RequestInit & { claims?: Record<string, unknown>; anonymous?: boolean } = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (!init.anonymous) headers.set("cf-access-jwt-assertion", await jwt(init.claims ?? {}));
+  if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  return SELF.fetch(`${ORIGIN}${path}`, { ...init, headers, redirect: "manual" });
+}
+
+async function signIn(): Promise<void> {
+  const start = await call("/oauth/basecamp/start");
+  expect(start.status).toBe(302);
+  const to = new URL(start.headers.get("location")!);
+  expect(to.origin + to.pathname).toBe("https://launchpad.37signals.com/authorization/new");
+  expect(to.searchParams.get("redirect_uri")).toBe("https://onetray.app/oauth/basecamp/callback");
+  const back = await call(`/oauth/basecamp/callback?code=abc&state=${to.searchParams.get("state")}`);
+  if (back.status !== 302) throw new Error(`sign-in answered ${back.status}: ${await back.text()}`);
+  expect(back.headers.get("location")).toBe(`https://onetray.app/accounts?connected=${ACCOUNT_ID}`);
+}
+
+const stub = () => pollerStub(env, ACCOUNT_ID);
+
+beforeEach(async () => {
+  await resetDb();
+  bc = new FakeBasecamp();
+  keys = (await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  // A new key, under a new kid, for every test (the Worker caches the team's keys by kid, as Access rotates them).
+  jwk = { ...((await crypto.subtle.exportKey("jwk", keys.publicKey)) as JsonWebKey), kid: crypto.randomUUID() };
+  vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.host === "team.example.com") return Response.json({ keys: [jwk] });
+    return bc.fetch(input, init);
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.deleteAll());
+});
+
+describe("the Access gate", () => {
+  it("answers only a valid Access identity for the owner", async () => {
+    expect((await call("/api/me", { anonymous: true })).status).toBe(403);
+    expect((await call("/api/me", { claims: { email: "someone@else.example" } })).status).toBe(403);
+    expect((await call("/api/me", { claims: { aud: ["other-app"] } })).status).toBe(403);
+    expect((await call("/api/me", { claims: { iss: "https://evil.example.com" } })).status).toBe(403);
+    expect((await call("/api/me", { claims: { exp: Math.floor(Date.now() / 1000) - 5 } })).status).toBe(403);
+    expect((await call("/oauth/basecamp/start", { anonymous: true })).status).toBe(403);
+    const ok = await call("/api/me", { claims: { email: "Owner@Example.com" } });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ email: "owner@example.com" });
+  });
+
+  it("refuses a token signed by another key", async () => {
+    const good = await jwt({});
+    const other = (await crypto.subtle.generateKey(
+      { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const [h, b] = good.split(".");
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", other.privateKey, new TextEncoder().encode(`${h}.${b}`));
+    const forged = `${h}.${b}.${base64url(new Uint8Array(sig))}`;
+    const res = await SELF.fetch(`${ORIGIN}/api/me`, { headers: { "cf-access-jwt-assertion": forged } });
+    expect(res.status).toBe(403);
+  });
+
+  it("refuses cross-site writes", async () => {
+    expect((await call("/api/items/1/done", { method: "POST", body: "{}", headers: { origin: "https://evil.example" } })).status).toBe(403);
+    expect((await call("/api/items/1/done", { method: "POST", body: "x=1", headers: { "content-type": "application/x-www-form-urlencoded" } })).status).toBe(415);
+  });
+});
+
+describe("Basecamp sign-in and the poller", () => {
+  it("signs in, reads the owner's notifications into the tray, and keeps no token in D1", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21 }), note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
+    bc.setComments(20, [comment(21, { parent: 20, content: "<p>Can you review?</p>" })]);
+    await signIn();
+    expect(bc.tokenCalls[0]!.get("grant_type")).toBe("authorization_code");
+    expect(bc.tokenCalls[0]!.get("client_secret")).toBe("test-secret");
+    expect(await runDurableObjectAlarm(stub())).toBe(true);
+
+    const res = await call("/api/items?view=open");
+    const data = (await res.json()) as { items: Array<Record<string, unknown>>; counts: Record<string, number> };
+    expect(data.items.map((i) => [i.kind, i.title, i.author_name, i.account_label])).toEqual([
+      ["comment", "Launch plan", "Jane Doe", "Honcho Design"],
+      ["assignment", "Ship the deck", "Jane Doe", "Honcho Design"],
+    ]);
+    expect(data.counts).toEqual({ open: 2, deferred: 0, processed: 0 });
+
+    const dump = await env.DB.prepare("SELECT * FROM accounts").all();
+    expect(JSON.stringify(dump.results)).not.toContain("access-1");
+    expect(dump.results[0]).toMatchObject({ id: ACCOUNT_ID, status: "ok", label: "Honcho Design" });
+    const stored = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get<string>("grant"));
+    expect(stored).toMatch(/^v1\./);
+    expect(stored).not.toContain("access-1");
+
+    // A second read with nothing new adds nothing; the alarm keeps itself armed.
+    expect(await runDurableObjectAlarm(stub())).toBe(true);
+    expect(((await (await call("/api/items")).json()) as { items: unknown[] }).items).toHaveLength(2);
+    const status = (await (await call("/api/accounts")).json()) as { accounts: Array<Record<string, any>> };
+    expect(status.accounts[0]).not.toHaveProperty("hook_path");
+    expect(status.accounts[0]!.poller).toMatchObject({ connected: true, seats: ["Honcho Design"], halted: null });
+    expect(status.accounts[0]!.poller.nextReadAt).not.toBeNull();
+  });
+
+  it("refuses to connect an agent's seat", async () => {
+    bc.identity = { ...IDENTITY, email_address: "agent@example.com" };
+    const start = await call("/oauth/basecamp/start");
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    const back = await call(`/oauth/basecamp/callback?code=abc&state=${state}`);
+    expect(back.status).toBe(403);
+    expect(await back.text()).toContain("agent");
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
+  });
+
+  it("refuses a stale or reused sign-in state", async () => {
+    const start = await call("/oauth/basecamp/start");
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    expect((await call(`/oauth/basecamp/callback?code=abc&state=${state}`)).status).toBe(302);
+    expect((await call(`/oauth/basecamp/callback?code=abc&state=${state}`)).status).toBe(400);
+    expect((await call(`/oauth/basecamp/callback?code=abc&state=forged`)).status).toBe(400);
+  });
+
+  it("stops reading, and asks for sign-in again, when the grant no longer reads as the owner", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    bc.profile = { ...OWNER, id: 7777, name: "Someone Else" };
+    bc.unreads = [note(9, { type: "Assignment", thread: 90 })];
+    await runDurableObjectAlarm(stub());
+    const acct = await env.DB.prepare("SELECT status, status_detail FROM accounts").first<{ status: string; status_detail: string }>();
+    expect(acct!.status).toBe("reauth");
+    expect(acct!.status_detail).toContain("sign in again");
+    expect(await runDurableObjectAlarm(stub())).toBe(false); // no alarm: it does nothing
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0);
+    // The cron does not re-arm a halted account.
+    await worker.scheduled(createScheduledController(), env);
+    expect(await runDurableObjectAlarm(stub())).toBe(false);
+    // Signing in again as the owner resumes.
+    bc.profile = { ...OWNER };
+    await signIn();
+    expect(await runDurableObjectAlarm(stub())).toBe(true);
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+  });
+
+  it("refreshes a refused token once, then reads again", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const realFetch = bc.fetch;
+    let refuse = true;
+    bc.fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (refuse && req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
+      return realFetch(input, init);
+    };
+    await runDurableObjectAlarm(stub());
+    expect(bc.tokenCalls.at(-1)!.get("grant_type")).toBe("refresh_token");
+    expect(bc.tokenCalls.at(-1)!.get("refresh_token")).toBe("refresh-1");
+    refuse = false;
+    bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
+  });
+
+  it("a failed read keeps every cursor and records the cause", async () => {
+    await signIn();
+    bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
+    bc.fail.add("/my/readings.json");
+    await runDurableObjectAlarm(stub());
+    const acct = await env.DB.prepare("SELECT status, status_detail FROM accounts").first<{ status: string; status_detail: string }>();
+    expect(acct).toMatchObject({ status: "error" });
+    expect(acct!.status_detail).toContain("HTTP 500");
+    bc.fail.clear();
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
+  });
+
+  it("disconnecting forgets the grant and keeps the items", async () => {
+    bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    expect((await call(`/api/accounts/${ACCOUNT_ID}/disconnect`, { method: "POST", body: "{}" })).status).toBe(200);
+    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("grant"))).toBeUndefined();
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("disconnected");
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
+  });
+});
+
+describe("the tray API", () => {
+  it("runs Done, Defer, Drop, Mute and Undo over HTTP", async () => {
+    bc.unreads = [note(1, { type: "Assignment", thread: 10 }), note(2, { type: "Assignment", thread: 20 }), note(3, { type: "Assignment", thread: 30 })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const list = async (view: string) => ((await (await call(`/api/items?view=${view}`)).json()) as { items: Array<{ id: number }> }).items;
+    const [a, b, c] = await list("open");
+    expect((await call(`/api/items/${a!.id}/done`, { method: "POST", body: "{}" })).status).toBe(200);
+    expect((await call(`/api/items/${b!.id}/defer`, { method: "POST", body: JSON.stringify({ until: new Date(Date.now() + 86400000).toISOString() }) })).status).toBe(200);
+    expect((await call(`/api/items/${c!.id}/mute`, { method: "POST", body: JSON.stringify({ scope: "nonsense" }) })).status).toBe(400);
+    expect((await call(`/api/items/${c!.id}/drop`, { method: "POST", body: JSON.stringify({ reason: "noise" }) })).status).toBe(200);
+    expect(await list("open")).toEqual([]);
+    expect(await list("deferred")).toHaveLength(1);
+    expect(await list("processed")).toHaveLength(2);
+    expect((await call(`/api/items/${a!.id}/done`, { method: "POST", body: "{}" })).status).toBe(409);
+    expect((await call(`/api/items/${a!.id}/undo`, { method: "POST", body: "{}" })).status).toBe(200);
+    const detail = (await (await call(`/api/items/${a!.id}`)).json()) as { ledger: Array<{ event: string }> };
+    expect(detail.ledger.map((l) => l.event)).toEqual(["received", "done", "reopened"]);
+    expect((await call(`/api/items/999999/done`, { method: "POST", body: "{}" })).status).toBe(404);
+  });
+
+  it("reports configuration presence only, never a value", async () => {
+    const res = await call("/api/doctor");
+    const text = await res.text();
+    expect(JSON.parse(text).config).toEqual({
+      access: true,
+      owner_email: true,
+      token_key: true,
+      basecamp_client_id: true,
+      basecamp_client_secret: true,
+      agent_emails: 1,
+    });
+    expect(text).not.toContain("test-secret");
+    expect(text).not.toContain(env.TOKEN_KEY!);
+  });
+});
+
+describe("webhooks and the cron", () => {
+  it("a webhook with the right path wakes the poller; anything else is not found", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const row = await env.DB.prepare("SELECT hook_path FROM accounts").first<{ hook_path: string }>();
+    expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/wrong`, { method: "POST", body: "{}" })).status).toBe(404);
+    expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/nobody/${row!.hook_path}`, { method: "POST", body: "{}" })).status).toBe(404);
+    await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.setAlarm(Date.now() + 60_000));
+    const hit = await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/${row!.hook_path}`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "comment_created", recording: { id: 1 } }),
+    });
+    expect(hit.status).toBe(204);
+    const at = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.getAlarm());
+    expect(at! - Date.now()).toBeLessThan(10_000);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0); // a hook never makes an item
+  });
+
+  it("registers wake webhooks only when the owner asks, once per project", async () => {
+    await signIn();
+    const res = (await (await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" })).json()) as Record<string, number>;
+    expect(res).toMatchObject({ added: 1, present: 0, refused: 0, left: 0 });
+    const again = (await (await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" })).json()) as Record<string, number>;
+    expect(again).toMatchObject({ added: 0, present: 1 });
+    const hooks = [...bc.hooks.values()].flat();
+    expect(hooks).toHaveLength(1);
+    expect(hooks[0]!.payload_url).toMatch(new RegExp(`^https://onetray\\.app/hooks/basecamp/${ACCOUNT_ID}/[A-Za-z0-9_-]{20,}$`));
+  });
+
+  it("the cron re-arms a lost alarm and reopens deferred items that are due", async () => {
+    bc.unreads = [note(1, { type: "Assignment", thread: 10 })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.deleteAlarm());
+    const id = ((await env.DB.prepare("SELECT id FROM items").first()) as { id: number }).id;
+    await env.DB.prepare("UPDATE items SET state = 'deferred', defer_until = '2000-01-01T00:00:00.000Z' WHERE id = ?").bind(id).run();
+    await worker.scheduled(createScheduledController(), env);
+    expect(await runDurableObjectAlarm(stub())).toBe(true);
+    expect((await env.DB.prepare("SELECT state FROM items").first())!.state).toBe("open");
+  });
+});

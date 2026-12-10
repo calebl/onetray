@@ -1,0 +1,22 @@
+# onetray
+
+One person's single tray: every notification from every account you connect lands in one
+list, marked with where it came from, to be processed. Open it where it lives, then Done,
+Defer, Drop or Mute; Processed keeps every outcome with Undo.
+
+Hosted at <https://onetray.app> on Cloudflare (a Worker, D1, one Durable Object per connected
+account as its poller, a cron sweep, static assets, Cloudflare Access for the one owner).
+
+Phase 1 reads **Basecamp**: the owner's own notifications (`/my/readings.json`), with one item
+per new comment or chat line they point at. GitHub, Gmail and Slack follow the same contract.
+
+- [docs/onetray.md](docs/onetray.md): the contract (items, ledger, identity check, the Basecamp
+  source, storage, hosting).
+- [docs/deploy.md](docs/deploy.md): Cloudflare resources, secrets, the Basecamp OAuth app, local
+  development.
+
+```sh
+npm install
+npm run check   # typecheck + tests in workerd
+npm run dev     # local, see docs/deploy.md
+```

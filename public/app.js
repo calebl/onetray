@@ -1,0 +1,424 @@
+// onetray's screen: one list, oldest first, with Open / Deferred / Processed, a source filter and search.
+// Every value from a source is put on the page as text (textContent), never as HTML.
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const SOURCE_MARK = { basecamp: "BC", github: "GH", gmail: "M", slack: "SL" };
+const SOURCE_NAME = { basecamp: "Basecamp", github: "GitHub", gmail: "Email", slack: "Slack" };
+const OUTCOME = { done: "Done", dismissed: "Dropped", muted: "Muted", skipped: "Skipped by a mute" };
+
+const state = {
+  view: "open",
+  items: [],
+  counts: { open: 0, deferred: 0, processed: 0 },
+  sel: 0,
+  open: new Set(), // expanded rows
+  opened: new Set(), // rows routed back to their source this session: offer Done
+  menu: null, // `${id}:defer` | `${id}:mute`
+  loading: false,
+};
+
+// ---- the header stays pinned on iPhone, keyboard open too -------------------------------------
+// The page never scrolls (body is fixed); the app is sized to the visual viewport and moved with it,
+// so when the keyboard opens and iOS shifts the visual viewport, the header stays at its top.
+function fitViewport() {
+  const vv = window.visualViewport;
+  const app = $("#app");
+  if (!vv) return;
+  document.documentElement.style.setProperty("--vvh", `${vv.height}px`);
+  app.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : "";
+}
+if (window.visualViewport) {
+  visualViewport.addEventListener("resize", fitViewport);
+  visualViewport.addEventListener("scroll", fitViewport);
+}
+window.addEventListener("scroll", () => window.scrollTo(0, 0)); // iOS may scroll the page to a focused field
+fitViewport();
+
+// ---- API ---------------------------------------------------------------------------------------
+async function api(path, body) {
+  const init = body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  const res = await fetch(`/api/${path}`, { credentials: "same-origin", ...init });
+  if (res.status === 403) throw new Error("Signed out, or not the owner. Reload to sign in.");
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function banner(msg, html) {
+  const b = $("#banner");
+  if (!msg && !html) {
+    b.hidden = true;
+    b.replaceChildren();
+    return;
+  }
+  b.hidden = false;
+  b.replaceChildren(...(html ?? [document.createTextNode(msg)]));
+}
+
+// ---- time --------------------------------------------------------------------------------------
+const fmtFull = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const fmtDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+function when(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const mins = Math.round((Date.now() - d.getTime()) / 60000);
+  if (mins >= 0 && mins < 1) return "now";
+  if (mins >= 0 && mins < 60) return `${mins}m`;
+  const sameDay = new Date().toDateString() === d.toDateString();
+  return sameDay ? fmtTime.format(d) : fmtDay.format(d);
+}
+function tomorrowNine() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(9, 0, 0, 0);
+  return d;
+}
+function nextMondayNine() {
+  const d = new Date();
+  d.setDate(d.getDate() + (((8 - d.getDay()) % 7) || 7));
+  d.setHours(9, 0, 0, 0);
+  return d;
+}
+
+// ---- rendering ---------------------------------------------------------------------------------
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid);
+  return e;
+}
+
+function rowFor(it, i) {
+  const expanded = state.open.has(it.id);
+  const who = el("span", { class: "who" }, el("b", {}, it.author_name || "Someone"), " ", it.kind_label,
+    it.author_role === "agent" ? el("span", { class: "tag agent" }, "your agent") : null,
+    it.author_role === "client" ? el("span", { class: "tag client" }, "client") : null,
+    " · ", it.container_name || it.account_label);
+  const head = el("div", { class: "row-head", onclick: () => { select(i); toggle(it.id); } },
+    el("span", { class: "mark", title: `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}` }, SOURCE_MARK[it.source] || "?"),
+    who,
+    el("time", { class: "when", datetime: it.created_at, title: fmtFull.format(new Date(it.created_at)) }, when(it.created_at)),
+    el("div", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null),
+    state.view === "processed" ? el("div", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? fmtFull.format(new Date(it.processed_at)) : ""}`) : null,
+    state.view === "deferred" && it.defer_until ? el("div", { class: "outcome" }, `Until ${fmtFull.format(new Date(it.defer_until))}`) : null,
+  );
+  const li = el("li", { class: `row${i === state.sel ? " sel" : ""}`, "data-id": String(it.id) }, head);
+  if (expanded) li.append(bodyFor(it));
+  return li;
+}
+
+function bodyFor(it) {
+  const processed = state.view === "processed";
+  const deferredView = state.view === "deferred";
+  const acts = [];
+  if (it.url) {
+    acts.push(el("button", { class: state.opened.has(it.id) ? "" : "primary", onclick: () => openItem(it) }, `Open in ${SOURCE_NAME[it.source] || "source"} ↗`));
+  }
+  if (!processed) {
+    acts.push(el("button", { class: state.opened.has(it.id) ? "primary" : "", onclick: () => verb(it, "done") }, "Done"));
+    acts.push(el("button", { onclick: () => toggleMenu(`${it.id}:defer`) }, "Defer…"));
+    acts.push(el("button", { onclick: () => dropItem(it) }, "Drop"));
+    acts.push(el("button", { onclick: () => toggleMenu(`${it.id}:mute`) }, "Mute…"));
+  }
+  if (processed || deferredView) acts.push(el("button", { onclick: () => verb(it, "undo") }, processed ? "Undo" : "Back to Open"));
+  if (state.opened.has(it.id) && !processed) acts.splice(1, 0, el("span", { class: "opened-hint" }, "Back from it? Mark it done."));
+
+  const deferMenu = el("div", { class: "menu", hidden: state.menu !== `${it.id}:defer` },
+    el("button", { onclick: () => deferTo(it, new Date(Date.now() + 3600e3)) }, "In an hour"),
+    el("button", { onclick: () => deferTo(it, tomorrowNine()) }, "Tomorrow 9:00"),
+    el("button", { onclick: () => deferTo(it, nextMondayNine()) }, "Monday 9:00"),
+    (() => {
+      const input = el("input", { type: "datetime-local", "aria-label": "Defer until" });
+      return el("span", {}, input, " ", el("button", { onclick: () => input.value && deferTo(it, new Date(input.value)) }, "Defer"));
+    })(),
+  );
+  const muteMenu = el("div", { class: "menu", hidden: state.menu !== `${it.id}:mute` },
+    el("button", { onclick: () => muteItem(it, "thread") }, "This thread"),
+    it.author_id ? el("button", { onclick: () => muteItem(it, "sender") }, `Everything from ${it.author_name || "this sender"}`) : null,
+    it.container_id ? el("button", { onclick: () => muteItem(it, "container") }, `Everything in ${it.container_name || "this project"}`) : null,
+  );
+  const body = el("div", { class: "body" },
+    el("p", { class: "text" }, it.text || it.title),
+    el("div", { class: "where" }, `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}${it.container_name ? ` · ${it.container_name}` : ""} · ${fmtFull.format(new Date(it.created_at))}`),
+    el("div", { class: "actions" }, acts),
+    deferMenu,
+    muteMenu,
+  );
+  if (processed) {
+    const ol = el("ol", { class: "ledger" });
+    body.append(ol);
+    api(`items/${it.id}`).then((d) => {
+      for (const l of d.ledger) {
+        ol.append(el("li", {}, `${fmtFull.format(new Date(l.at))}: ${l.event}${l.via ? ` (${l.via})` : ""}${l.reason ? ` — ${l.reason}` : ""}${l.until ? ` until ${fmtFull.format(new Date(l.until))}` : ""}`));
+      }
+    }).catch(() => {});
+  }
+  return body;
+}
+
+function render() {
+  const list = $("#list");
+  list.replaceChildren(...state.items.map(rowFor));
+  for (const [k, v] of Object.entries(state.counts)) {
+    const n = document.querySelector(`[data-count="${k}"]`);
+    if (n) n.textContent = v ? String(v) : "";
+  }
+  const empty = $("#empty");
+  empty.hidden = state.items.length > 0 || state.loading || state.view === "accounts";
+  empty.textContent = { open: "Nothing to process.", deferred: "Nothing deferred.", processed: "Nothing processed yet." }[state.view] || "";
+  document.title = state.view === "open" && state.counts.open ? `(${state.counts.open}) onetray` : "onetray";
+}
+
+function select(i, scroll = false) {
+  if (!state.items.length) return;
+  state.sel = Math.max(0, Math.min(i, state.items.length - 1));
+  for (const [n, li] of [...$("#list").children].entries()) li.classList.toggle("sel", n === state.sel);
+  if (scroll) $("#list").children[state.sel]?.scrollIntoView({ block: "nearest" });
+}
+
+function toggle(id) {
+  if (state.open.has(id)) state.open.delete(id);
+  else state.open.add(id);
+  state.menu = null;
+  render();
+}
+
+function toggleMenu(key) {
+  state.menu = state.menu === key ? null : key;
+  render();
+}
+
+// ---- verbs -------------------------------------------------------------------------------------
+async function verb(it, name, body = {}) {
+  try {
+    await api(`items/${it.id}/${name}`, body);
+    state.open.delete(it.id);
+    state.opened.delete(it.id);
+    state.menu = null;
+    await load();
+  } catch (e) {
+    banner(e.message);
+  }
+}
+function safeUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+function openItem(it) {
+  const url = safeUrl(it.url);
+  if (!url) return banner("That item has no link to open.");
+  window.open(url, "_blank", "noopener");
+  state.opened.add(it.id);
+  state.open.add(it.id);
+  render();
+}
+function deferTo(it, date) {
+  if (Number.isNaN(date.getTime())) return;
+  verb(it, "defer", { until: date.toISOString() });
+}
+function dropItem(it) {
+  const reason = window.prompt("Drop — a reason? (optional)", "");
+  if (reason === null) return;
+  verb(it, "drop", { reason });
+}
+function muteItem(it, scope) {
+  verb(it, "mute", { scope });
+}
+
+// ---- loading -----------------------------------------------------------------------------------
+async function load() {
+  if (state.view === "accounts") return loadAccounts();
+  state.loading = true;
+  const q = new URLSearchParams({ view: state.view });
+  if ($("#source").value) q.set("source", $("#source").value);
+  if ($("#q").value.trim()) q.set("q", $("#q").value.trim());
+  try {
+    const data = await api(`items?${q}`);
+    const keep = state.items[state.sel]?.id;
+    state.items = data.items;
+    state.counts = data.counts;
+    const at = state.items.findIndex((x) => x.id === keep);
+    state.sel = at >= 0 ? at : Math.min(state.sel, Math.max(state.items.length - 1, 0));
+    banner(null);
+  } catch (e) {
+    banner(e.message);
+  } finally {
+    state.loading = false;
+    render();
+  }
+  checkAccounts();
+}
+
+async function checkAccounts() {
+  try {
+    const { accounts } = await api("accounts");
+    const live = accounts.filter((a) => a.status !== "disconnected");
+    const bad = live.filter((a) => a.status === "reauth" || a.status === "error");
+    $("#acct-dot").hidden = bad.length === 0 && live.length > 0;
+    if (state.view !== "accounts" && live.length === 0) {
+      banner(null, [document.createTextNode("No account connected yet. "), el("a", { href: "/accounts", "data-nav": true }, "Connect Basecamp")]);
+    } else if (state.view !== "accounts" && bad.some((a) => a.status === "reauth")) {
+      banner(null, [document.createTextNode("An account needs you to sign in again. "), el("a", { href: "/accounts", "data-nav": true }, "Accounts")]);
+    }
+  } catch {
+    /* the list's own error already shows */
+  }
+}
+
+async function loadAccounts() {
+  const box = $("#accounts");
+  try {
+    const [{ accounts }, doctor] = await Promise.all([api("accounts"), api("doctor")]);
+    const cards = accounts.map((a) => {
+      const p = a.poller || {};
+      const label = { ok: "Reading", reauth: "Sign in again", error: "Read failing", disconnected: "Disconnected" }[a.status] || a.status;
+      const acts = [];
+      if (a.status !== "disconnected") {
+        acts.push(el("button", { onclick: async () => { await act(a.id, "read"); } }, "Read now"));
+        acts.push(el("button", { title: "Ask Basecamp to ping onetray when something changes in each of your projects (visible to project admins)", onclick: async () => {
+          if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
+          const r = await act(a.id, "webhooks");
+          if (r) alert(`Webhooks: ${r.added} added, ${r.present} already there, ${r.refused} refused${r.left ? `, ${r.left} left: press again` : ""}.`);
+        } }, "Register wake webhooks"));
+      }
+      acts.push(el("a", { href: "/oauth/basecamp/start", class: a.status === "reauth" ? "btn primary" : "btn" }, a.status === "disconnected" ? "Connect again" : "Sign in again"));
+      if (a.status !== "disconnected") {
+        acts.push(el("button", { class: "danger", onclick: async () => {
+          if (!confirm("Disconnect? onetray forgets the sign-in and stops reading; items and history stay. Revoke the grant at launchpad.37signals.com too.")) return;
+          await act(a.id, "disconnect");
+        } }, "Disconnect"));
+      }
+      return el("div", { class: "card" },
+        el("h3", {}, `${SOURCE_NAME[a.source] || a.source}: ${a.label}`),
+        el("div", {}, el("span", { class: `status ${a.status}` }, label), a.identity_email ? ` · signed in as ${a.identity_email}` : ""),
+        el("div", { class: "meta" },
+          `Last good read: ${a.last_ok_at ? fmtFull.format(new Date(a.last_ok_at)) : "never"}`,
+          p.nextReadAt ? ` · next read ${fmtTime.format(new Date(p.nextReadAt))}` : "",
+          p.webhooks ? ` · ${p.webhooks} wake webhook(s)` : "",
+          a.status_detail ? el("div", {}, a.status_detail) : null,
+          (p.notes || []).length ? el("div", {}, p.notes.join("; ")) : null,
+        ),
+        el("div", { class: "actions" }, acts),
+      );
+    });
+    const c = doctor.config;
+    const checks = [
+      [c.access && c.owner_email, "Cloudflare Access verifies the owner"],
+      [c.token_key, "Token key set (tokens are sealed at rest)"],
+      [c.basecamp_client_id && c.basecamp_client_secret, "Basecamp OAuth app configured"],
+      [c.agent_emails > 0, `Agent seats named (${c.agent_emails}): labelled "your agent", never connectable`],
+    ];
+    box.replaceChildren(
+      el("h2", {}, "Accounts"),
+      ...cards,
+      el("div", { class: "actions" }, el("a", { href: "/oauth/basecamp/start", class: "btn primary" }, "Connect Basecamp")),
+      el("h2", {}, "Status"),
+      el("ul", { class: "checks" }, checks.map(([ok, text]) => el("li", { class: ok ? "yes" : "" }, text))),
+      el("p", { class: "meta" }, `Items: ${doctor.counts.open} open, ${doctor.counts.deferred} deferred, ${doctor.counts.processed} processed.`),
+    );
+    banner(null);
+  } catch (e) {
+    banner(e.message);
+  }
+}
+
+async function act(id, what) {
+  try {
+    const r = await api(`accounts/${encodeURIComponent(id)}/${what}`, {});
+    setTimeout(loadAccounts, what === "read" ? 3000 : 0);
+    return r;
+  } catch (e) {
+    banner(e.message);
+    return null;
+  }
+}
+
+// ---- routing -----------------------------------------------------------------------------------
+const ROUTES = { "/": "open", "/deferred": "deferred", "/processed": "processed", "/accounts": "accounts" };
+function route() {
+  state.view = ROUTES[location.pathname] || "open";
+  state.items = [];
+  state.open.clear();
+  state.menu = null;
+  state.sel = 0;
+  for (const a of document.querySelectorAll("[data-view]")) {
+    if (a.dataset.view === state.view) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  const accounts = state.view === "accounts";
+  $("#accounts").hidden = !accounts;
+  $("#list").hidden = accounts;
+  $("#tools").hidden = accounts;
+  $("#empty").hidden = true;
+  render();
+  load();
+}
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-nav]");
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  e.preventDefault();
+  if (a.getAttribute("href") !== location.pathname) history.pushState(null, "", a.getAttribute("href"));
+  route();
+});
+window.addEventListener("popstate", route);
+
+let searchTimer;
+$("#q").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(load, 200);
+});
+$("#source").addEventListener("change", load);
+$("#help-btn").addEventListener("click", () => $("#help").showModal());
+
+// ---- keyboard ----------------------------------------------------------------------------------
+function go(path) {
+  history.pushState(null, "", path);
+  route();
+}
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
+  if (typing) {
+    if (e.key === "Escape") document.activeElement.blur();
+    return;
+  }
+  const it = state.items[state.sel];
+  const processed = state.view === "processed";
+  switch (e.key) {
+    case "j": select(state.sel + 1, true); break;
+    case "k": select(state.sel - 1, true); break;
+    case "Enter": if (it) toggle(it.id); break;
+    case "o": if (it?.url) openItem(it); break;
+    case "d": if (it && !processed) verb(it, "done"); break;
+    case "s": if (it && !processed) deferTo(it, tomorrowNine()); break;
+    case "x": if (it && !processed) dropItem(it); break;
+    case "m": if (it && !processed) muteItem(it, "thread"); break;
+    case "u": if (it && state.view !== "open") verb(it, "undo"); break;
+    case "1": go("/"); break;
+    case "2": go("/deferred"); break;
+    case "3": go("/processed"); break;
+    case "/": e.preventDefault(); $("#q").focus(); break;
+    case "?": $("#help").showModal(); break;
+    default: return;
+  }
+});
+
+// Fresh items without a reload: every 30 seconds while the page is visible and nothing is expanded.
+setInterval(() => {
+  if (document.visibilityState === "visible" && state.open.size === 0 && state.view !== "accounts") load();
+}, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.open.size === 0) load();
+});
+
+route();
