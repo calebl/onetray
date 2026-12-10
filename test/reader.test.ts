@@ -245,8 +245,30 @@ describe("limits and edges", () => {
     expect(r.items).toHaveLength(2);
     expect(r.pending).toBe(2);
     expect(Object.keys(state.readings!)).toHaveLength(2);
+    expect(state.readAt).toBeUndefined();
+    expect(state.pendingReadings).toEqual(["3", "4"]);
+    bc.unreads = [];
+    bc.reads = [3, 4].map((n) => note(n, { thread: 10 * n, anchor: 10 * n + 1, unread: false }));
     r = await read(40);
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:31", "comment:41"]);
+    expect(state.pendingReadings).toBeUndefined();
+  });
+
+  it("retries a failed first thread read after the notification is read in Basecamp", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    bc.fail.add("/recordings/20/comments.json");
+    let r = await read();
+    expect(r.pending).toBe(1);
+    expect(state.readAt).toBeUndefined();
+    expect(state.pendingReadings).toEqual(["2"]);
+
+    bc.fail.clear();
+    bc.unreads = [];
+    bc.reads = [note(2, { thread: 20, anchor: 21, unread: false })];
+    r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:21"]);
+    expect(state.pendingReadings).toBeUndefined();
   });
 
   it("reads every page of a long thread", async () => {

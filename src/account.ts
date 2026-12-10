@@ -69,6 +69,7 @@ interface PendingSignIn {
 
 export interface PollerStatus {
   connected: boolean;
+  pendingSignIn: boolean;
   seats: string[];
   lastReadAt: string | null;
   halted: string | null;
@@ -210,13 +211,15 @@ export class AccountPoller extends DurableObject<Env> {
 
   async status(): Promise<PollerStatus> {
     return this.serialize(async () => {
-      const [meta, grant, at] = await Promise.all([
+      const [meta, grant, pendingSignIn, at] = await Promise.all([
         this.meta(),
         this.ctx.storage.get<string>("grant"),
+        this.ctx.storage.get<PendingSignIn>("pending-signin"),
         this.ctx.storage.getAlarm(),
       ]);
       return {
         connected: !!meta && !!grant,
+        pendingSignIn: !!pendingSignIn,
         seats: meta?.seats.map((s) => s.name) ?? [],
         lastReadAt: meta?.lastReadAt ? new Date(meta.lastReadAt).toISOString() : null,
         halted: meta?.halted ?? null,

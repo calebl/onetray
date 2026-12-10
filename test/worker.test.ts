@@ -423,6 +423,30 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
   });
 
+  it("does not reconcile a staged sign-in as a missing grant", async () => {
+    await signIn();
+    await stub().disconnect();
+    await env.DB.prepare("UPDATE accounts SET status = 'ok', status_detail = NULL, disconnected_at = NULL WHERE id = ?").bind(ACCOUNT_ID).run();
+    const seat = bc.accounts[0]!;
+    await stub().stageSignIn({
+      accountId: ACCOUNT_ID,
+      token: { access_token: "staged-access", refresh_token: "staged-refresh", expires_in: 1209600 },
+      identityId: String(IDENTITY.id),
+      identityName: "Owner Example",
+      identityEmail: "owner@example.com",
+      seats: [{ accountId: seat.id, name: seat.name, href: seat.href, appHref: seat.app_href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
+    });
+
+    const listed = (await (await call("/api/accounts")).json()) as { accounts: Array<Record<string, any>> };
+    expect(listed.accounts[0]).toMatchObject({ status: "ok", poller: { connected: false, pendingSignIn: true } });
+    await worker.scheduled(createScheduledController(), env);
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+
+    await stub().commitSignIn();
+    expect(await stub().status()).toMatchObject({ connected: true, pendingSignIn: false });
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+  });
+
   it("the Accounts list reconciles a connected row whose poller grant is gone", async () => {
     await signIn();
     await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.deleteAll());
@@ -466,6 +490,21 @@ describe("Basecamp sign-in and the poller", () => {
 });
 
 describe("the tray API", () => {
+  it("records whether Done happened from the tray or after Open", async () => {
+    bc.unreads = [note(1, { type: "Assignment", thread: 10 }), note(2, { type: "Assignment", thread: 20 })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const items = ((await (await call("/api/items")).json()) as { items: Array<{ id: number }> }).items;
+
+    expect((await call(`/api/items/${items[0]!.id}/done`, { method: "POST", body: "{}" })).status).toBe(200);
+    expect((await call(`/api/items/${items[1]!.id}/done`, { method: "POST", body: JSON.stringify({ via: "source" }) })).status).toBe(200);
+
+    const tray = (await (await call(`/api/items/${items[0]!.id}`)).json()) as { ledger: Array<{ event: string; via: string | null }> };
+    const source = (await (await call(`/api/items/${items[1]!.id}`)).json()) as { ledger: Array<{ event: string; via: string | null }> };
+    expect(tray.ledger.at(-1)).toMatchObject({ event: "done", via: "tray" });
+    expect(source.ledger.at(-1)).toMatchObject({ event: "done", via: "source" });
+  });
+
   it("runs Done, Defer, Drop, Mute and Undo over HTTP", async () => {
     bc.unreads = [note(1, { type: "Assignment", thread: 10 }), note(2, { type: "Assignment", thread: 20 }), note(3, { type: "Assignment", thread: 30 })];
     await signIn();

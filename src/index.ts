@@ -202,8 +202,11 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     }
     if (method !== "POST") return json({ error: "method not allowed" }, 405);
     const b = await body(request);
-    if (verb === "done") await markDone(env.DB, id);
-    else if (verb === "defer") await defer(env.DB, id, String(b.until ?? ""));
+    if (verb === "done") {
+      const via = b.via === undefined ? "tray" : String(b.via);
+      if (via !== "tray" && via !== "source") return json({ error: "via must be tray or source" }, 400);
+      await markDone(env.DB, id, via);
+    } else if (verb === "defer") await defer(env.DB, id, String(b.until ?? ""));
     else if (verb === "drop") await drop(env.DB, id, typeof b.reason === "string" ? b.reason : null);
     else if (verb === "mute") {
       const scope = String(b.scope ?? "") as MuteScope;
@@ -221,7 +224,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
         const { hook_path: _secret, ...pub } = a;
         if (a.status === "disconnected") return { ...pub, poller: null };
         const poller = await pollerStub(env, a.id).status();
-        if (!poller.connected) {
+        if (!poller.connected && !poller.pendingSignIn) {
           await markDisconnected(env.DB, a.id);
           const reconciled = await getAccount(env.DB, a.id);
           if (!reconciled) return { ...pub, status: "disconnected", status_detail: null, poller };
@@ -320,10 +323,10 @@ export default {
       try {
         const stub = pollerStub(env, a.id);
         const status = await stub.status();
-        if (!status.connected) {
+        if (!status.connected && !status.pendingSignIn) {
           await markDisconnected(env.DB, a.id);
           console.log(`cron: ${a.id}: missing grant reconciled as disconnected`);
-        } else if (a.status !== "reauth" && (await stub.ensureAlarm())) {
+        } else if (status.connected && a.status !== "reauth" && (await stub.ensureAlarm())) {
           console.log(`cron: ${a.id}: alarm re-armed`);
         }
       } catch (e) {

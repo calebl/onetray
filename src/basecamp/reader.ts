@@ -28,6 +28,7 @@ export interface SeatState {
   readings?: Record<string, string>;
   /** "<bucket>:<recording>" -> the newest comment or line id read there */
   threads?: Record<string, number>;
+  pendingReadings?: string[];
   readAt?: string;
 }
 
@@ -116,6 +117,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   const cursors = state.readings ?? {};
   const threads: Record<string, number> = { ...(state.threads ?? {}) };
   const next: Record<string, string> = {};
+  const pendingReadings = new Set(state.pendingReadings ?? []);
   const items: NewItem[] = [];
   const notes: string[] = [];
   const failed: string[] = [];
@@ -259,13 +261,15 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const prev = cursors[id];
     const unread = !!r.unread_at;
     const afterLastRead = !!state.readAt && Date.parse(s) > Date.parse(state.readAt);
-    const active = unread || afterLastRead;
+    const active = unread || afterLastRead || pendingReadings.has(id);
     if (QUIET.has(r.type ?? "") || prev === s) {
       next[id] = s;
+      pendingReadings.delete(id);
       continue;
     }
     if (prev === undefined && !active) {
       next[id] = s;
+      pendingReadings.delete(id);
       seeded++;
       continue;
     }
@@ -276,23 +280,38 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     if (!thread) {
       if (active) items.push(readingItem(r, w));
       next[id] = s;
+      pendingReadings.delete(id);
       continue;
     }
     if (api.remaining() < reserve) {
       if (prev !== undefined) next[id] = prev;
+      else pendingReadings.add(id);
       pending++;
       continue;
     }
     try {
       items.push(...(await readThread(r, w, chat, active)));
       next[id] = s;
+      pendingReadings.delete(id);
     } catch (e) {
       if (prev !== undefined) next[id] = prev; // a failed read keeps the cursor: the next read retries
+      else pendingReadings.add(id);
       pending++;
       if (!(e instanceof BudgetSpent)) failed.push(`${w.bucket}:${w.thread}: ${(e as Error).message}`);
     }
   }
   if (seeded) notes.push(`${seeded} read notification(s) seeded, not listed`);
   if (pending) notes.push(`${pending} notification(s) left for the next read`);
-  return { items, state: { readings: next, threads, readAt: pending ? state.readAt ?? readAt : readAt }, notes, pending, failed };
+  return {
+    items,
+    state: {
+      readings: next,
+      threads,
+      pendingReadings: pendingReadings.size ? [...pendingReadings] : undefined,
+      readAt: pending ? state.readAt : readAt,
+    },
+    notes,
+    pending,
+    failed,
+  };
 }

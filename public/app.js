@@ -13,6 +13,7 @@ const state = {
   sel: 0,
   open: new Set(), // expanded rows
   opened: new Set(), // rows routed back to their source this session: offer Done
+  pending: new Set(),
   menu: null, // `${id}:defer` | `${id}:mute`
   loading: false,
   loadGeneration: 0,
@@ -127,32 +128,33 @@ function rowFor(it, i) {
 function bodyFor(it) {
   const processed = state.view === "processed";
   const deferredView = state.view === "deferred";
+  const pending = state.pending.has(it.id);
   const acts = [];
   if (it.url) {
     acts.push(el("button", { class: state.opened.has(it.id) ? "" : "primary", onclick: () => openItem(it) }, `Open in ${SOURCE_NAME[it.source] || "source"} ↗`));
   }
   if (!processed) {
-    acts.push(el("button", { class: state.opened.has(it.id) ? "primary" : "", onclick: () => verb(it, "done") }, "Done"));
-    acts.push(el("button", { onclick: () => toggleMenu(`${it.id}:defer`) }, "Defer…"));
-    acts.push(el("button", { onclick: () => dropItem(it) }, "Drop"));
-    acts.push(el("button", { onclick: () => toggleMenu(`${it.id}:mute`) }, "Mute…"));
+    acts.push(el("button", { class: state.opened.has(it.id) ? "primary" : "", disabled: pending, onclick: () => doneItem(it) }, "Done"));
+    acts.push(el("button", { disabled: pending, onclick: () => toggleMenu(`${it.id}:defer`) }, "Defer…"));
+    acts.push(el("button", { disabled: pending, onclick: () => dropItem(it) }, "Drop"));
+    acts.push(el("button", { disabled: pending, onclick: () => toggleMenu(`${it.id}:mute`) }, "Mute…"));
   }
-  if (processed || deferredView) acts.push(el("button", { onclick: () => verb(it, "undo") }, processed ? "Undo" : "Back to Open"));
+  if (processed || deferredView) acts.push(el("button", { disabled: pending, onclick: () => verb(it, "undo") }, processed ? "Undo" : "Back to Open"));
   if (state.opened.has(it.id) && !processed) acts.splice(1, 0, el("span", { class: "opened-hint" }, "Back from it? Mark it done."));
 
   const deferMenu = el("div", { class: "menu", hidden: state.menu !== `${it.id}:defer` },
-    el("button", { onclick: () => deferTo(it, new Date(Date.now() + 3600e3)) }, "In an hour"),
-    el("button", { onclick: () => deferTo(it, tomorrowNine()) }, "Tomorrow 9:00"),
-    el("button", { onclick: () => deferTo(it, nextMondayNine()) }, "Monday 9:00"),
+    el("button", { disabled: pending, onclick: () => deferTo(it, new Date(Date.now() + 3600e3)) }, "In an hour"),
+    el("button", { disabled: pending, onclick: () => deferTo(it, tomorrowNine()) }, "Tomorrow 9:00"),
+    el("button", { disabled: pending, onclick: () => deferTo(it, nextMondayNine()) }, "Monday 9:00"),
     (() => {
       const input = el("input", { type: "datetime-local", "aria-label": "Defer until" });
-      return el("span", {}, input, " ", el("button", { onclick: () => input.value && deferTo(it, new Date(input.value)) }, "Defer"));
+      return el("span", {}, input, " ", el("button", { disabled: pending, onclick: () => input.value && deferTo(it, new Date(input.value)) }, "Defer"));
     })(),
   );
   const muteMenu = el("div", { class: "menu", hidden: state.menu !== `${it.id}:mute` },
-    el("button", { onclick: () => muteItem(it, "thread") }, "This thread"),
-    it.author_id ? el("button", { onclick: () => muteItem(it, "sender") }, `Everything from ${it.author_name || "this sender"}`) : null,
-    it.container_id ? el("button", { onclick: () => muteItem(it, "container") }, `Everything in ${it.container_name || "this project"}`) : null,
+    el("button", { disabled: pending, onclick: () => muteItem(it, "thread") }, "This thread"),
+    it.author_id ? el("button", { disabled: pending, onclick: () => muteItem(it, "sender") }, `Everything from ${it.author_name || "this sender"}`) : null,
+    it.container_id ? el("button", { disabled: pending, onclick: () => muteItem(it, "container") }, `Everything in ${it.container_name || "this project"}`) : null,
   );
   const body = el("div", { class: "body" },
     el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
@@ -215,6 +217,9 @@ function toggleMenu(key) {
 
 // ---- verbs -------------------------------------------------------------------------------------
 async function verb(it, name, body = {}) {
+  if (state.pending.has(it.id)) return;
+  state.pending.add(it.id);
+  render();
   try {
     await api(`items/${it.id}/${name}`, body);
     state.open.delete(it.id);
@@ -223,7 +228,13 @@ async function verb(it, name, body = {}) {
     await load();
   } catch (e) {
     banner(e.message);
+  } finally {
+    state.pending.delete(it.id);
+    render();
   }
+}
+function doneItem(it) {
+  verb(it, "done", { via: state.opened.has(it.id) ? "source" : "tray" });
 }
 function safeUrl(url) {
   try {
@@ -498,7 +509,7 @@ document.addEventListener("keydown", (e) => {
     case "k": select(state.sel - 1, true); break;
     case "Enter": if (!it) return; toggle(it.id); break;
     case "o": if (!it?.url) return; openItem(it); break;
-    case "d": if (!it || processed) return; verb(it, "done"); break;
+    case "d": if (!it || processed) return; doneItem(it); break;
     case "s": if (!it || processed) return; deferTo(it, tomorrowNine()); break;
     case "x": if (!it || processed) return; dropItem(it); break;
     case "m": if (!it || processed) return; muteItem(it, "thread"); break;

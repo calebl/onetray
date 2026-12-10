@@ -140,7 +140,7 @@ describe("verbs", () => {
     expect(await ids("open")).toEqual(["a"]);
     expect((await itemLedger(env.DB, a)).map((l) => [l.event, l.via])).toEqual([
       ["received", null],
-      ["done", "source"],
+      ["done", "tray"],
       ["reopened", "undo"],
     ]);
     expect((await itemLedger(env.DB, b)).at(-1)).toMatchObject({ event: "dismissed", reason: "not mine" });

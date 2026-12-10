@@ -302,11 +302,10 @@ async function requireChanged(db: D1Database, id: number, changes: number | unde
   throw new VerbError(message, 409);
 }
 
-/** Done: the owner handled it where it lives (routed back), so `via: source`. */
-export async function markDone(db: D1Database, id: number, now = nowIso()): Promise<void> {
+export async function markDone(db: D1Database, id: number, via: "tray" | "source" = "tray", now = nowIso()): Promise<void> {
   const eligible = "id = ? AND user_id = ? AND state IN ('open', 'deferred')";
   const res = await db.batch([
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'done', 'source', ? FROM items WHERE ${eligible}`).bind(now, id, OWNER_ID),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'done', ?, ? FROM items WHERE ${eligible}`).bind(via, now, id, OWNER_ID),
     db.prepare(`UPDATE items SET state = 'processed', outcome = 'done', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, id, OWNER_ID),
   ]);
   await requireChanged(db, id, res[1]?.meta.changes, "item is already processed");

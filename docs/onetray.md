@@ -84,8 +84,8 @@ item's outcome is its last line. Every line carries `user_id`, `item_id` and `at
 | Verb | What it does | Ledger |
 | --- | --- | --- |
 | (arrival) | the item is stored | `received` |
-| Open | opens `url` in a new tab; on return the row offers Done | none (Open alone settles nothing) |
-| Done | the owner handled it where it lives | `done`, `via: source` (later `via: reply`) |
+| Open | opens `url` in a new tab; on return the row emphasizes Done | none (Open alone settles nothing) |
+| Done | the owner handled it from the tray preview or at its source after Open | `done`, `via: tray` or `via: source` respectively (later `via: reply`) |
 | Defer | hides it until a date; it reopens then | `deferred`, `until`; then `reopened`, `via: defer` |
 | Drop | not for the owner, with an optional reason | `dismissed`, `reason` |
 | Mute | from the item: this thread, this sender, or this project | `muted` with the `rule_id`; each open item the rule matches, and each later arrival it matches, gets `skipped` with the `rule_id` |
