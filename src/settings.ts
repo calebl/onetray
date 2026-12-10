@@ -34,10 +34,11 @@ export async function saveBasecampApp(env: Env, ownerEmail: string, clientId: st
   const secret = clientSecret.trim();
   if (!/^[A-Za-z0-9_-]{8,200}$/.test(id)) throw new SettingsError("the client ID looks wrong: paste it from launchpad.37signals.com");
   if (!/^[A-Za-z0-9_-]{8,200}$/.test(secret)) throw new SettingsError("the client secret looks wrong: paste it from launchpad.37signals.com");
+  if (await basecampApp(env)) throw new SettingsError("the Basecamp app is already saved");
   const sealed = await seal(env.TOKEN_KEY, secret);
   const now = nowIso();
   await ensureOwner(env.DB, ownerEmail);
-  const put = "INSERT INTO settings (user_id, key, value, sealed, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, sealed = excluded.sealed, updated_at = excluded.updated_at";
+  const put = "INSERT INTO settings (user_id, key, value, sealed, updated_at) VALUES (?, ?, ?, ?, ?)";
   await env.DB.batch([
     env.DB.prepare(put).bind(OWNER_ID, "basecamp.client_id", id, 0, now),
     env.DB.prepare(put).bind(OWNER_ID, "basecamp.client_secret", sealed, 1, now),

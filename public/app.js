@@ -1,4 +1,4 @@
-// onetray's screen: one list, oldest first, with Open / Deferred / Processed, a source filter and search.
+// onetray's screen: one list, oldest first, with Open / Deferred / Processed and a source filter.
 // Every value from a source is put on the page as text (textContent), never as HTML.
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -15,6 +15,7 @@ const state = {
   opened: new Set(), // rows routed back to their source this session: offer Done
   menu: null, // `${id}:defer` | `${id}:mute`
   loading: false,
+  loadGeneration: 0,
 };
 
 // ---- the header stays pinned on iPhone, keyboard open too -------------------------------------
@@ -153,13 +154,21 @@ function bodyFor(it) {
   if (processed) {
     const ol = el("ol", { class: "ledger" });
     body.append(ol);
-    api(`items/${it.id}`).then((d) => {
-      for (const l of d.ledger) {
-        ol.append(el("li", {}, `${fmtFull.format(new Date(l.at))}: ${l.event}${l.via ? ` (${l.via})` : ""}${l.reason ? ` — ${l.reason}` : ""}${l.until ? ` until ${fmtFull.format(new Date(l.until))}` : ""}`));
-      }
-    }).catch(() => {});
+    loadLedger(ol, it.id);
   }
   return body;
+}
+
+async function loadLedger(ol, id) {
+  ol.replaceChildren(el("li", {}, "Loading history…"));
+  try {
+    const data = await api(`items/${id}`);
+    ol.replaceChildren(...data.ledger.map((l) =>
+      el("li", {}, `${fmtFull.format(new Date(l.at))}: ${l.event}${l.via ? ` (${l.via})` : ""}${l.reason ? ` — ${l.reason}` : ""}${l.until ? ` until ${fmtFull.format(new Date(l.until))}` : ""}`),
+    ));
+  } catch (error) {
+    ol.replaceChildren(el("li", {}, `History could not be loaded: ${error.message} `, el("button", { onclick: () => loadLedger(ol, id) }, "Retry")));
+  }
 }
 
 function render() {
@@ -237,13 +246,14 @@ function muteItem(it, scope) {
 
 // ---- loading -----------------------------------------------------------------------------------
 async function load() {
-  if (state.view === "accounts") return loadAccounts();
+  const generation = ++state.loadGeneration;
+  if (state.view === "accounts") return loadAccounts(generation);
   state.loading = true;
   const q = new URLSearchParams({ view: state.view });
   if ($("#source").value) q.set("source", $("#source").value);
-  if ($("#q").value.trim()) q.set("q", $("#q").value.trim());
   try {
     const data = await api(`items?${q}`);
+    if (generation !== state.loadGeneration) return;
     const keep = state.items[state.sel]?.id;
     state.items = data.items;
     state.counts = data.counts;
@@ -251,17 +261,20 @@ async function load() {
     state.sel = at >= 0 ? at : Math.min(state.sel, Math.max(state.items.length - 1, 0));
     banner(null);
   } catch (e) {
-    banner(e.message);
+    if (generation === state.loadGeneration) banner(e.message);
   } finally {
-    state.loading = false;
-    render();
+    if (generation === state.loadGeneration) {
+      state.loading = false;
+      render();
+    }
   }
-  checkAccounts();
+  if (generation === state.loadGeneration) checkAccounts(generation);
 }
 
-async function checkAccounts() {
+async function checkAccounts(generation) {
   try {
     const { accounts } = await api("accounts");
+    if (generation !== state.loadGeneration) return;
     const live = accounts.filter((a) => a.status !== "disconnected");
     const bad = live.filter((a) => a.status === "reauth" || a.status === "error");
     $("#acct-dot").hidden = bad.length === 0 && live.length > 0;
@@ -281,7 +294,7 @@ let settingsCache = null;
 async function basecampSetup() {
   const s = settingsCache;
   const id = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "Client ID", placeholder: "Client ID", value: s.basecamp.client_id || "" });
-  const secret = el("input", { type: "password", autocomplete: "off", "aria-label": "Client secret", placeholder: s.basecamp.configured ? "Client secret (saved; paste to replace)" : "Client secret" });
+  const secret = el("input", { type: "password", autocomplete: "off", "aria-label": "Client secret", placeholder: "Client secret" });
   const msg = el("div", { class: "meta" });
   const form = el("form", { class: "setup", onsubmit: async (e) => {
     e.preventDefault();
@@ -291,7 +304,7 @@ async function basecampSetup() {
     } catch (err) {
       msg.textContent = err.message;
     }
-  } }, id, secret, el("button", { type: "submit", class: s.basecamp.configured ? "" : "primary" }, s.basecamp.configured ? "Replace" : "Save"), msg);
+  } }, id, secret, el("button", { type: "submit", class: "primary" }, "Save"), msg);
   const redirect = el("code", {}, s.basecamp_redirect_uri);
   const steps = el("ol", { class: "meta steps" },
     el("li", {}, "At ", el("a", { href: "https://launchpad.37signals.com/integrations", target: "_blank", rel: "noopener" }, "launchpad.37signals.com/integrations"),
@@ -305,7 +318,7 @@ async function basecampSetup() {
   return el("div", { class: "card" },
     el("h3", {}, "Basecamp"),
     s.basecamp.configured ? el("div", { class: "meta" }, `App entered (client ID ${s.basecamp.client_id}).`) : steps,
-    s.basecamp.configured ? el("details", {}, el("summary", { class: "meta" }, "Replace the app"), form) : form,
+    s.basecamp.configured ? null : form,
     el("div", { class: "actions" }, connect),
   );
 }
@@ -327,10 +340,11 @@ function agentSeats(s) {
   );
 }
 
-async function loadAccounts() {
+async function loadAccounts(generation = ++state.loadGeneration) {
   const box = $("#accounts");
   try {
     const [{ accounts }, doctor, settings] = await Promise.all([api("accounts"), api("doctor"), api("settings")]);
+    if (generation !== state.loadGeneration || state.view !== "accounts") return;
     settingsCache = settings;
     const cards = accounts.map((a) => {
       const p = a.poller || {};
@@ -383,14 +397,14 @@ async function loadAccounts() {
     );
     banner(null);
   } catch (e) {
-    banner(e.message);
+    if (generation === state.loadGeneration) banner(e.message);
   }
 }
 
 async function act(id, what) {
   try {
     const r = await api(`accounts/${encodeURIComponent(id)}/${what}`, {});
-    setTimeout(loadAccounts, what === "read" ? 3000 : 0);
+    setTimeout(() => { if (state.view === "accounts") loadAccounts(); }, what === "read" ? 3000 : 0);
     return r;
   } catch (e) {
     banner(e.message);
@@ -427,11 +441,6 @@ document.addEventListener("click", (e) => {
 });
 window.addEventListener("popstate", route);
 
-let searchTimer;
-$("#q").addEventListener("input", () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(load, 200);
-});
 $("#source").addEventListener("change", load);
 $("#help-btn").addEventListener("click", () => $("#help").showModal());
 
@@ -462,7 +471,6 @@ document.addEventListener("keydown", (e) => {
     case "1": go("/"); break;
     case "2": go("/deferred"); break;
     case "3": go("/processed"); break;
-    case "/": e.preventDefault(); $("#q").focus(); break;
     case "?": $("#help").showModal(); break;
     default: return;
   }

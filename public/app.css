@@ -101,7 +101,7 @@ body {
 .bar-tools { display: flex; gap: 8px; margin-top: 8px; }
 .bar-tools[hidden] { display: none; }
 a { color: var(--accent); }
-select, input[type="search"], input[type="datetime-local"], input[type="text"], input[type="password"] {
+select, input[type="datetime-local"], input[type="text"], input[type="password"] {
   font: inherit;
   font-size: 16px; /* 16px keeps iOS from zooming on focus */
   color: var(--ink);
@@ -111,7 +111,6 @@ select, input[type="search"], input[type="datetime-local"], input[type="text"], 
   padding: 5px 8px;
   min-width: 0;
 }
-#q { flex: 1; }
 button, .btn {
   display: inline-block;
   text-decoration: none;

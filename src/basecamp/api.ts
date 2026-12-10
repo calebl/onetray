@@ -112,20 +112,20 @@ export class BasecampApi {
     return list.sort((a, b) => a.id - b.id);
   }
 
-  /**
-   * A chat's (Campfire's or Ping's) lines newer than `after`, oldest first by id. Pages are followed only
-   * while every line on them is still newer than `after`, at most `maxPages`.
-   */
+  /** A chat's (Campfire's or Ping's) complete set of lines newer than `after`, oldest first by id. */
   async lines(href: string, bucket: string, chat: number, after: number | null, maxPages = 4): Promise<BcLine[]> {
     const out = new Map<number, BcLine>();
-    let next: string | null = `${href}/buckets/${bucket}/chats/${chat}/lines.json`;
+    const url = `${href}/buckets/${bucket}/chats/${chat}/lines.json`;
+    let next: string | null = url;
+    let reached = false;
     for (let page = 0; next && page < maxPages; page++) {
       const r: { data: unknown; next: string | null } = await this.call("GET", next);
       const batch = (r.data as BcLine[] | null) ?? [];
       for (const l of batch) out.set(l.id, l);
-      if (after === null || batch.length === 0 || batch.some((l) => l.id <= after)) break;
-      next = r.next;
+      reached = batch.length === 0 || (after !== null && batch.some((l) => l.id <= after));
+      next = reached ? null : r.next;
     }
+    if (next && !reached) throw new BasecampError(`GET ${new URL(url).pathname}: more than ${maxPages} pages before the saved cursor`, 0);
     return [...out.values()].sort((a, b) => a.id - b.id);
   }
 

@@ -75,8 +75,10 @@ describe("insertItems", () => {
       { kind: "url", value: "3.basecamp.com/1/buckets/5/todos/20" },
       { kind: "url", value: "github.com/acme/site/pull/12" },
     ]);
-    const people = await env.DB.prepare("SELECT role, source, person_id, name FROM people").all();
+    const people = await env.DB.prepare("SELECT role, source, person_id, name, user_id FROM people").all();
     expect(people.results).toHaveLength(2);
+    expect(people.results.every((row) => row.user_id === "owner")).toBe(true);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE user_id = 'owner' AND item_id = ?").bind(await idOf("comment:21")).first<{ n: number }>())!.n).toBe(6);
     expect(await itemLedger(env.DB, await idOf("comment:21"))).toMatchObject([{ event: "received" }]);
   });
 
@@ -156,10 +158,16 @@ describe("verbs", () => {
     await expect(mute(env.DB, await idOf("x"), "container")).rejects.toThrow(/no container/);
   });
 
-  it("search and the source filter narrow the list", async () => {
-    await insertItems(env.DB, ACCT, "basecamp", [item("q", { title: "Budget review", createdAt: "2026-12-10T12:00:00.000Z" })]);
-    expect((await listItems(env.DB, { view: "open", q: "budget" })).map((i) => i.external_key)).toEqual(["q"]);
-    expect((await listItems(env.DB, { view: "open", q: "100%" })).map((i) => i.external_key)).toEqual([]);
+  it("allows only one concurrent outcome for an item", async () => {
+    const a = await idOf("a");
+    const results = await Promise.allSettled([markDone(env.DB, a), drop(env.DB, a, "noise")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    const events = (await itemLedger(env.DB, a)).map((line) => line.event);
+    expect(events.filter((event) => event === "done" || event === "dismissed")).toHaveLength(1);
+  });
+
+  it("the source filter narrows the list", async () => {
     expect(await listItems(env.DB, { view: "open", source: "github" })).toEqual([]);
   });
 });

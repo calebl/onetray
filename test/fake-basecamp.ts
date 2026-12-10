@@ -13,7 +13,7 @@ export const JANE: BcPerson = { id: 2002, name: "Jane Doe", email_address: "jane
 export const CLIENT: BcPerson = { id: 3003, name: "Carl Client", email_address: "carl@client.example", client: true };
 export const AGENT: BcPerson = { id: 4004, name: "firstmate", email_address: "agent@example.com" };
 export const PROJECT = 2085958505;
-export const IDENTITY = { id: 9999999, first_name: "Owner", last_name: "Person", email_address: "owner@corp.example" };
+export const IDENTITY = { id: 9999999, first_name: "Owner", last_name: "Person", email_address: "owner@example.com" };
 
 export function gid(id: number): string {
   return btoa(`gid://bc3/Recording/${id}`).replace(/=+$/, "");
@@ -94,6 +94,9 @@ export class FakeBasecamp {
   profile: BcPerson = { ...OWNER };
   unreads: BcReading[] = [];
   reads: BcReading[] = [];
+  accounts = [{ product: "bc3", id: ACCOUNT, name: "Honcho Design", href: HREF, app_href: APP }];
+  profiles = new Map<number, BcPerson>();
+  seatReadings = new Map<number, { unreads: BcReading[]; reads: BcReading[] }>();
   comments = new Map<string, BcComment[]>(); // "<bucket>:<recording>"
   lines = new Map<string, BcComment[]>(); // "<bucket>:<chat>"
   projects = [{ id: PROJECT, name: "The Leto Laptop" }];
@@ -147,12 +150,17 @@ export class FakeBasecamp {
       return Response.json({
         expires_at: "2026-12-24T00:00:00Z",
         identity: this.identity,
-        accounts: [{ product: "bc3", id: ACCOUNT, name: "Honcho Design", href: HREF, app_href: APP }],
+        accounts: this.accounts,
       });
     }
-    const local = path.replace(`/${ACCOUNT}`, "");
-    if (local === "/my/profile.json") return Response.json(this.profile);
-    if (local === "/my/readings.json") return Response.json({ unreads: this.unreads, reads: this.reads, memories: [], bubble_ups: [] });
+    const account = this.accounts.find((a) => path.startsWith(`/${a.id}/`));
+    if (!account) return new Response("not found", { status: 404 });
+    const local = path.replace(`/${account.id}`, "");
+    if (local === "/my/profile.json") return Response.json(this.profiles.get(account.id) ?? this.profile);
+    if (local === "/my/readings.json") {
+      const readings = this.seatReadings.get(account.id);
+      return Response.json({ unreads: readings?.unreads ?? this.unreads, reads: readings?.reads ?? this.reads, memories: [], bubble_ups: [] });
+    }
     let m = /^\/buckets\/(\d+)\/recordings\/(\d+)\/comments\.json$/.exec(local);
     if (m) return this.page(url, [...(this.comments.get(`${m[1]}:${m[2]}`) ?? [])].sort((a, b) => a.id - b.id));
     m = /^\/buckets\/(\d+)\/chats\/(\d+)\/lines\.json$/.exec(local);

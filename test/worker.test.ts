@@ -39,8 +39,11 @@ const CLIENT_SECRET = "test-client-secret-0123456789";
 
 /** The owner's one-time setup, done in the app: the Basecamp app's credentials and the agent seats. */
 async function setUp(): Promise<void> {
-  const app = await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET }) });
-  expect(app.status).toBe(200);
+  const settings = (await (await call("/api/settings")).json()) as { basecamp: { configured: boolean } };
+  if (!settings.basecamp.configured) {
+    const app = await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET }) });
+    expect(app.status).toBe(200);
+  }
   const agents = await call("/api/settings/agents", { method: "POST", body: JSON.stringify({ emails: "Agent@Example.com" }) });
   expect(agents.status).toBe(200);
 }
@@ -148,6 +151,17 @@ describe("Basecamp sign-in and the poller", () => {
     expect(status.accounts[0]!.poller.nextReadAt).not.toBeNull();
   });
 
+  it("refuses a Basecamp identity whose email is not the Access owner's", async () => {
+    bc.identity = { ...IDENTITY, email_address: "someone@example.com" };
+    await setUp();
+    const start = await call("/oauth/basecamp/start");
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    const back = await call(`/oauth/basecamp/callback?code=abc&state=${state}`);
+    expect(back.status).toBe(403);
+    expect(await back.text()).toContain("owner@example.com");
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
+  });
+
   it("refuses to connect an agent's seat", async () => {
     bc.identity = { ...IDENTITY, email_address: "agent@example.com" };
     await setUp();
@@ -168,7 +182,20 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await call(`/oauth/basecamp/callback?code=abc&state=forged`)).status).toBe(400);
   });
 
-  it("stops reading, and asks for sign-in again, when the grant no longer reads as the owner", async () => {
+  it("stops reading when the Launchpad identity email changes", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    bc.identity = { ...IDENTITY, email_address: "someone@example.com" };
+    await runInDurableObject(stub(), async (_o: AccountPoller, state) => {
+      const meta = await state.storage.get<any>("meta");
+      meta.checkedAt = 0;
+      await state.storage.put("meta", meta);
+    });
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("reauth");
+  });
+
+  it("stops reading, and asks for sign-in again, when a Basecamp seat changes person", async () => {
     await signIn();
     await runDurableObjectAlarm(stub());
     bc.profile = { ...OWNER, id: 7777, name: "Someone Else" };
@@ -207,6 +234,32 @@ describe("Basecamp sign-in and the poller", () => {
     await runDurableObjectAlarm(stub());
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
+  });
+
+  it("rotates the starting seat when the request budget runs out", async () => {
+    await setUp();
+    const seats = Array.from({ length: 21 }, (_, i) => {
+      const accountId = 10_000 + i;
+      const href = `https://3.basecampapi.com/${accountId}`;
+      bc.accounts.push({ product: "bc3", id: accountId, name: `Seat ${i + 1}`, href, app_href: `https://3.basecamp.com/${accountId}` });
+      bc.profiles.set(accountId, { ...OWNER });
+      return { accountId, name: `Seat ${i + 1}`, href, appHref: `https://3.basecamp.com/${accountId}`, personId: OWNER.id, personSgid: OWNER.attachable_sgid ?? null };
+    });
+    bc.accounts = bc.accounts.slice(1);
+    await stub().signIn({
+      accountId: ACCOUNT_ID,
+      token: { access_token: "access-rotation", refresh_token: "refresh-rotation", expires_in: 1209600 },
+      identityId: String(IDENTITY.id),
+      identityName: "Owner Person",
+      identityEmail: "owner@example.com",
+      seats,
+    });
+    await runDurableObjectAlarm(stub());
+    const meta = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get<any>("meta"));
+    expect(meta.nextSeatIndex).toBe(20);
+    bc.calls = [];
+    await runDurableObjectAlarm(stub());
+    expect(bc.calls.some((c) => c.includes("/10020/my/readings.json"))).toBe(true);
   });
 
   it("a failed read keeps every cursor and records the cause", async () => {
@@ -295,20 +348,16 @@ describe("in-app setup", () => {
     expect(JSON.stringify(rows.results)).not.toContain(CLIENT_SECRET);
   });
 
-  it("replacing the app takes effect at the next sign-in and refresh", async () => {
-    await signIn();
-    const other = "another-client-secret-9876543210";
-    await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: "second-client-id", client_secret: other }) });
-    const realFetch = bc.fetch; // Basecamp refuses the current token, so the next read refreshes it
-    bc.fetch = async (input, init) => {
-      const req = input instanceof Request ? input : new Request(String(input), init);
-      if (req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
-      return realFetch(input, init);
-    };
-    await runDurableObjectAlarm(stub());
-    expect(bc.tokenCalls.at(-1)!.get("grant_type")).toBe("refresh_token");
-    expect(bc.tokenCalls.at(-1)!.get("client_id")).toBe("second-client-id");
-    expect(bc.tokenCalls.at(-1)!.get("client_secret")).toBe(other);
+  it("refuses to replace a saved Basecamp app", async () => {
+    await setUp();
+    const res = await call("/api/settings/basecamp", {
+      method: "POST",
+      body: JSON.stringify({ client_id: "second-client-id", client_secret: "another-client-secret-9876543210" }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("already saved");
+    const settings = (await (await call("/api/settings")).json()) as { basecamp: { client_id: string } };
+    expect(settings.basecamp.client_id).toBe(CLIENT_ID);
   });
 
   it("refuses malformed values, and the owner's own email as an agent seat", async () => {
@@ -345,6 +394,15 @@ describe("webhooks and the cron", () => {
     const at = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.getAlarm());
     expect(at! - Date.now()).toBeLessThan(10_000);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0); // a hook never makes an item
+  });
+
+  it("checks the current identity before registering any webhook", async () => {
+    await signIn();
+    bc.identity = { ...IDENTITY, email_address: "someone@example.com" };
+    const res = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
+    expect(res.status).toBe(500);
+    expect([...bc.hooks.values()].flat()).toHaveLength(0);
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("reauth");
   });
 
   it("registers wake webhooks only when the owner asks, once per project", async () => {

@@ -14,15 +14,15 @@ sources (GitHub, Gmail, Slack) fill the same item, ledger and identity contracts
 onetray holds only grants the owner made with their own account on each platform. It never
 holds a company-level token, and it never reads or posts for anyone else.
 
-- Every read first checks that the grant still resolves to the person who connected it (the
-  identity check below). A grant that resolves to anyone else makes that account do nothing:
+- Every read first checks that the grant still resolves to the Access owner's email and the
+  Basecamp people recorded at sign-in (the identity check below). A grant that resolves to anyone else makes that account do nothing:
   no read, no item, no write, and a "sign in again" status on the Accounts page.
 - An agent's seat (an email the owner lists under "Agent seats" on the Accounts page, such as
   firstmate's Basecamp person) can never be connected. Items written by an agent seat are
   labelled "your agent".
 - Tokens are sealed with AES-GCM under `TOKEN_KEY` and stored only in the account's own Durable
   Object. They never reach D1, logs, the screen or the API; status says "connected" or not.
-- Each platform's OAuth app (client ID and secret) is entered by the owner on the Accounts page;
+- Each platform's OAuth app (client ID and secret) is entered once by the owner on the Accounts page;
   the secret is sealed under `TOKEN_KEY` before it reaches D1 and is never returned by the API.
 
 ## Setup without environment variables
@@ -39,8 +39,8 @@ secret, an environment variable or a deploy:
    `/oauth/basecamp/start` answers 409.
 
 The Worker's own infrastructure secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY`) are set once at
-deploy by whoever deploys; the owner never touches them. Replacing an app on the Accounts page
-takes effect at the next sign-in and the next token refresh.
+deploy by whoever deploys; the owner never touches them. The Basecamp app is first-time setup:
+once saved, the app cannot be replaced from onetray.
 
 **Later, for other users.** A hosted onetray for more people would ship one registered Basecamp
 app, entered once by the operator, so each user only clicks Connect. The pieces are already
@@ -74,7 +74,7 @@ chat line a notification pointed at. Every item carries:
 | `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
 | `user_id` | the owner (`owner`) for every row today, so a second user later is a row and an Access policy, not a migration |
 
-The screen shows one list with Open, Deferred and Processed, a source filter and search. The
+The screen shows one list with Open, Deferred and Processed and a source filter. The
 row shows the source mark, who, what, when and one line; expanding it shows the full text,
 where it came from, and the verbs.
 
@@ -95,7 +95,7 @@ item's outcome is its last line. Every line carries `user_id`, `item_id` and `at
 
 Rules are made from an item only; there is no free-text rule editor. Keyboard: `j`/`k` move,
 Enter expands, `o` opens, `d` done, `s` defer to tomorrow 9:00, `x` drop, `m` mute the thread,
-`u` undo, `1`/`2`/`3` switch views, `/` searches.
+`u` undo, and `1`/`2`/`3` switch views.
 
 Reserved for later: `delegated` (hand an item to firstmate, pulled by a local poller with its
 own token, never pushed into the home machine) and `grouped` / `ungrouped` (grouping).
@@ -114,7 +114,7 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 
 | Source | Sign-in | Identity check on every read |
 | --- | --- | --- |
-| Basecamp (phase 1) | OAuth 2 at Launchpad, the owner's own account | `GET /my/profile.json` per Basecamp account must return the person id recorded at sign-in; Launchpad's `GET /authorization.json` identity id is checked at sign-in, after every token refresh and hourly |
+| Basecamp (phase 1) | OAuth 2 at Launchpad; its identity email must equal the Access owner's email | `GET /my/profile.json` per Basecamp account must return the person id recorded at sign-in; Launchpad's `GET /authorization.json` identity id and email are checked at sign-in, after every token refresh and hourly |
 | GitHub (later) | OAuth App user token (only an OAuth App or classic PAT can read notifications) | `GET /user` login |
 | Gmail (later) | Personal-mode OAuth client | `users.getProfile` `emailAddress` |
 | Slack (later) | user token (`authed_user`) per workspace | `auth.test` user id equals `authed_user.id` |
@@ -162,7 +162,8 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   it; a failed readings read changes nothing.
 - **Limits:** one read makes at most 40 requests (inside Workers Free's 50 subrequests and
   Basecamp's 50 requests per 10 seconds); notifications past that wait for the next read, 10
-  seconds later. A 429 waits for `Retry-After`.
+  seconds later. The poller persists a round-robin seat resume point so a busy earlier seat
+  cannot starve later seats. A 429 waits for `Retry-After`.
 - **No writes.** onetray does not mark notifications read in Basecamp in phase 1: the cursor,
   never the read flag, decides what is new, so the owner reading in Basecamp loses nothing.
 
@@ -177,7 +178,7 @@ answers 404. A missed webhook costs latency, never an item.
 
 ## Storage
 
-D1 (`migrations/0001_init.sql`):
+D1 (`migrations/0001_init.sql` through `0003_row_ownership.sql`):
 
 - `users`: the owner, with the email Access signs in as.
 - `accounts`: one row per connected sign-in, with its status (`ok`, `reauth`, `error`,
@@ -192,10 +193,12 @@ D1 (`migrations/0001_init.sql`):
 - `oauth_states`: one row per sign-in started, consumed by its callback within 10 minutes.
 - `settings` (`migrations/0002_settings.sql`): what the owner enters on the Accounts page, per
   user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
+- `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
+  (`links`, `mail_ids`, `people`).
 
 The poller's Durable Object storage (one per sign-in, named by the account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification
-cursors and thread cursors per seat, and the registered webhook ids.
+cursors and thread cursors per seat, the round-robin seat resume point, and the registered webhook ids.
 
 ## Hosting
 

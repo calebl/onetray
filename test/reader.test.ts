@@ -148,6 +148,29 @@ describe("chats and Pings", () => {
     expect(threadCalls()).toHaveLength(2); // page 1 (107, 106), then page 2 (105, 104) reaches the cursor
   });
 
+  it("reads every page of an unanchored unread chat", async () => {
+    bc.pageSize = 2;
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: null, path: "chats", section: "chats", title: "Campfire", at: "2026-12-10T10:00:00.000Z" })];
+    bc.setLines(77, [101, 102, 103, 104, 105].map((id) => line(id, { at: "2026-12-10T10:01:00.000Z" })));
+    const r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["line:101", "line:102", "line:103", "line:104", "line:105"]);
+    expect(threadCalls()).toHaveLength(3);
+  });
+
+  it("keeps chat cursors when the page cap cannot reach the saved cursor", async () => {
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 100, path: "chats", section: "chats", title: "Campfire" })];
+    bc.setLines(77, [line(100)]);
+    await read();
+    const before = structuredClone(state);
+    bc.pageSize = 2;
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 101, path: "chats", section: "chats", title: "Campfire", at: "2026-12-10T11:00:00.000Z" })];
+    bc.setLines(77, Array.from({ length: 10 }, (_, i) => line(101 + i)));
+    const r = await read();
+    expect(r.items).toEqual([]);
+    expect(r.failed[0]).toContain("more than 4 pages");
+    expect(state).toEqual(before);
+  });
+
   it("a Ping line is a ping", async () => {
     bc.unreads = [note(6, { type: "Chat", thread: 88, anchor: 201, path: "circles", section: "pings", bucket: 555, title: "Jane Doe" })];
     bc.setLines(88, [line(201, { chat: 88 })], 555);

@@ -42,6 +42,7 @@ export interface Meta {
   lastCause: string | null;
   notes: string[];
   webhooks: Record<string, number>;
+  nextSeatIndex: number;
 }
 
 export interface ConnectInput {
@@ -107,6 +108,7 @@ export class AccountPoller extends DurableObject<Env> {
       lastCause: null,
       notes: [],
       webhooks: old?.webhooks ?? {},
+      nextSeatIndex: old?.nextSeatIndex ?? 0,
     };
     await this.ctx.storage.put("meta", meta);
     await this.ctx.storage.setAlarm(Date.now() + 500);
@@ -176,29 +178,23 @@ export class AccountPoller extends DurableObject<Env> {
         meta.checkedAt = 0; // a new token: check who it is now
       }
       const api = new BasecampApi(grant.access, this.env.USER_AGENT, READ_BUDGET);
-      if (Date.now() - meta.checkedAt > IDENTITY_EVERY_MS) {
-        const auth = await api.authorization();
-        if (String(auth.identity?.id) !== meta.identityId) {
-          const who = auth.identity?.email_address ?? String(auth.identity?.id);
-          return this.halt(meta, `this sign-in now resolves to ${who}, not ${meta.identityEmail ?? meta.identityId}; sign in again`);
-        }
-        meta.checkedAt = Date.now();
-      }
+      const agents = await this.verifyIdentity(meta, api, false);
+      if (!agents) return null;
       const notes: string[] = [];
       let pending = 0;
-      const agents = await agentEmails(this.env);
-      for (const seat of meta.seats) {
-        const me = await api.profile(seat.href); // the per-read identity check, per Basecamp account
-        if (me.id !== seat.personId) {
-          return this.halt(meta, `${seat.name}: this sign-in now reads as person ${me.id} (${me.name ?? "?"}), not ${seat.personId}; sign in again`);
-        }
+      const start = meta.seats.length ? (meta.nextSeatIndex ?? 0) % meta.seats.length : 0;
+      for (let n = 0; n < meta.seats.length; n++) {
+        const index = (start + n) % meta.seats.length;
+        const seat = meta.seats[index]!;
+        if (!(await this.verifySeat(meta, api, seat))) return null;
+        meta.nextSeatIndex = (index + 1) % meta.seats.length;
         const key = `seat:${seat.accountId}`;
         const state = (await this.ctx.storage.get<SeatState>(key)) ?? {};
         const res = await readSeat(api, seat, state, { agentEmails: agents });
         const ins = await insertItems(db, id, "basecamp", res.items); // save first ...
         await this.ctx.storage.put(key, res.state); // ... then advance
         pending += res.pending;
-        notes.push(...res.notes.map((n) => `${seat.name}: ${n}`), ...res.failed.map((f) => `${seat.name}: thread ${f}`));
+        notes.push(...res.notes.map((note) => `${seat.name}: ${note}`), ...res.failed.map((f) => `${seat.name}: thread ${f}`));
         if (ins.added || ins.skipped) console.log(`${id} ${seat.name}: ${ins.added} item(s) added, ${ins.skipped} skipped by mute rules`);
       }
       meta.lastReadAt = Date.now();
@@ -229,6 +225,33 @@ export class AccountPoller extends DurableObject<Env> {
     }
   }
 
+  private async verifyIdentity(meta: Meta, api: BasecampApi, force: boolean): Promise<string[] | null> {
+    const agents = await agentEmails(this.env);
+    const expected = this.env.OWNER_EMAIL?.trim().toLowerCase() ?? "";
+    if (!expected || meta.identityEmail?.toLowerCase() !== expected || agents.includes(expected)) {
+      await this.halt(meta, `this sign-in must belong to ${expected || "the Access owner"}; sign in again`);
+      return null;
+    }
+    if (force || Date.now() - meta.checkedAt > IDENTITY_EVERY_MS) {
+      const auth = await api.authorization();
+      const email = auth.identity?.email_address?.trim().toLowerCase() ?? "";
+      if (String(auth.identity?.id) !== meta.identityId || email !== expected || agents.includes(email)) {
+        const who = email || String(auth.identity?.id);
+        await this.halt(meta, `this sign-in now resolves to ${who}, not ${expected}; sign in again`);
+        return null;
+      }
+      meta.checkedAt = Date.now();
+    }
+    return agents;
+  }
+
+  private async verifySeat(meta: Meta, api: BasecampApi, seat: Seat): Promise<boolean> {
+    const me = await api.profile(seat.href);
+    if (me.id === seat.personId) return true;
+    await this.halt(meta, `${seat.name}: this sign-in now reads as person ${me.id} (${me.name ?? "?"}), not ${seat.personId}; sign in again`);
+    return false;
+  }
+
   /** A failed read keeps every cursor; the cause is logged once, not every read. */
   private async fail(meta: Meta, status: string, cause: string, retryMs: number | null): Promise<number | null> {
     if (meta.lastCause !== cause) console.log(`${meta.accountId}: read failed: ${cause}`);
@@ -255,7 +278,13 @@ export class AccountPoller extends DurableObject<Env> {
   async registerWebhooks(payloadUrl: string): Promise<{ added: number; present: number; refused: number; left: number }> {
     const meta = await this.meta();
     if (!meta || meta.halted) throw new Error("account is not connected");
-    const api = new BasecampApi((await this.grant()).access, this.env.USER_AGENT, 45);
+    let grant = await this.grant();
+    if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) grant = await this.refresh(grant);
+    const api = new BasecampApi(grant.access, this.env.USER_AGENT, 45);
+    if (!(await this.verifyIdentity(meta, api, true))) throw new Error("account needs sign in again");
+    for (const seat of meta.seats) {
+      if (!(await this.verifySeat(meta, api, seat))) throw new Error("account needs sign in again");
+    }
     const out = { added: 0, present: 0, refused: 0, left: 0 };
     for (const seat of meta.seats) {
       const projects = await api.projects(seat.href);

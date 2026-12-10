@@ -91,13 +91,16 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
   const api = new BasecampApi(token.access_token, env.USER_AGENT, 20);
   try {
     const auth = await api.authorization();
-    const email = auth.identity?.email_address?.toLowerCase() ?? null;
-    if (email && (await agentEmails(env)).includes(email)) {
+    const email = auth.identity?.email_address?.trim().toLowerCase() ?? null;
+    if (!email || email !== ownerEmail.trim().toLowerCase()) {
       return page(
-        "That is an agent's seat",
-        `${email} is listed as an agent seat on the Accounts page. onetray holds only the owner's own sign-ins; sign out of that Basecamp identity and connect your own.`,
+        "That is not the owner's Basecamp identity",
+        `Sign in to Basecamp as ${ownerEmail} and try again. Nothing from this sign-in was stored.`,
         403,
       );
+    }
+    if ((await agentEmails(env)).includes(email)) {
+      return page("That is an agent's seat", `${email} is listed as an agent seat. Nothing from this sign-in was stored.`, 403);
     }
     const bc3 = (auth.accounts ?? []).filter((a) => a.product === "bc3");
     if (bc3.length === 0) return page("No Basecamp account", "That sign-in has no Basecamp (bc3) account to read.", 400);
@@ -157,7 +160,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     const view = (url.searchParams.get("view") ?? "open") as View;
     if (!VIEWS.includes(view)) return json({ error: "view must be open, deferred or processed" }, 400);
     const [items, n] = await Promise.all([
-      listItems(env.DB, { view, source: url.searchParams.get("source"), q: url.searchParams.get("q") }),
+      listItems(env.DB, { view, source: url.searchParams.get("source") }),
       counts(env.DB),
     ]);
     return json({ items, counts: n });
