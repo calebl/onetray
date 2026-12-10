@@ -32,7 +32,12 @@ async function tokenCall(env: Env, app: OAuthApp, params: Record<string, string>
     if (params.grant_type === "refresh_token" && (res.status === 400 || res.status === 401) && detail.includes("invalid_grant")) {
       throw new RefreshRejected(`POST /authorization/token (refresh_token): HTTP ${res.status} invalid_grant`);
     }
-    throw new BasecampError(`POST /authorization/token (${params.grant_type}): HTTP ${res.status}`, res.status);
+    const retryAfter = res.headers.get("retry-after");
+    throw new BasecampError(
+      `POST /authorization/token (${params.grant_type}): HTTP ${res.status}`,
+      res.status,
+      retryAfter ? Number(retryAfter) || null : null,
+    );
   }
   const tok = (await res.json()) as BcToken;
   if (!tok.access_token) throw new BasecampError("POST /authorization/token: no access_token in the answer", res.status);

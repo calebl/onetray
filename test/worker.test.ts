@@ -98,15 +98,13 @@ afterEach(async () => {
 
 describe("the Access gate", () => {
   it("answers only a valid Access identity for the owner", async () => {
-    expect((await call("/api/me", { anonymous: true })).status).toBe(403);
-    expect((await call("/api/me", { claims: { email: "someone@else.example" } })).status).toBe(403);
-    expect((await call("/api/me", { claims: { aud: ["other-app"] } })).status).toBe(403);
-    expect((await call("/api/me", { claims: { iss: "https://evil.example.com" } })).status).toBe(403);
-    expect((await call("/api/me", { claims: { exp: Math.floor(Date.now() / 1000) - 5 } })).status).toBe(403);
+    expect((await call("/api/items", { anonymous: true })).status).toBe(403);
+    expect((await call("/api/items", { claims: { email: "someone@else.example" } })).status).toBe(403);
+    expect((await call("/api/items", { claims: { aud: ["other-app"] } })).status).toBe(403);
+    expect((await call("/api/items", { claims: { iss: "https://evil.example.com" } })).status).toBe(403);
+    expect((await call("/api/items", { claims: { exp: Math.floor(Date.now() / 1000) - 5 } })).status).toBe(403);
     expect((await call("/oauth/basecamp/start", { anonymous: true })).status).toBe(403);
-    const ok = await call("/api/me", { claims: { email: "Owner@Example.com" } });
-    expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ email: "owner@example.com" });
+    expect((await call("/api/items", { claims: { email: "Owner@Example.com" } })).status).toBe(200);
   });
 
   it("refuses a token signed by another key", async () => {
@@ -119,7 +117,7 @@ describe("the Access gate", () => {
     const [h, b] = good.split(".");
     const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", other.privateKey, new TextEncoder().encode(`${h}.${b}`));
     const forged = `${h}.${b}.${jwtBase64url(new Uint8Array(sig))}`;
-    const res = await SELF.fetch(`${ORIGIN}/api/me`, { headers: { "cf-access-jwt-assertion": forged } });
+    const res = await SELF.fetch(`${ORIGIN}/api/items`, { headers: { "cf-access-jwt-assertion": forged } });
     expect(res.status).toBe(403);
   });
 
@@ -285,11 +283,11 @@ describe("Basecamp sign-in and the poller", () => {
     expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
   });
 
-  it("a superseded callback does not roll back another staged attempt", async () => {
+  it("a superseded callback may leave its D1 label without rolling back the winning poller", async () => {
     await signIn();
     const start = await call("/oauth/basecamp/start");
     const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
-    bc.accounts = [{ ...bc.accounts[0]!, name: "Newer account" }];
+    bc.accounts = [{ ...bc.accounts[0]!, name: "Losing callback label" }];
     const supersededStub = {
       stageSignIn: vi.fn(async () => {}),
       commitSignIn: vi.fn(async () => { throw new Error("this sign-in attempt was superseded"); }),
@@ -308,7 +306,7 @@ describe("Basecamp sign-in and the poller", () => {
 
     expect((await worker.fetch(request, supersededEnv)).status).toBe(502);
     expect(supersededStub.disconnect).not.toHaveBeenCalled();
-    expect(await env.DB.prepare("SELECT status, label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "ok", label: "Newer account" });
+    expect(await env.DB.prepare("SELECT status, label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "ok", label: "Losing callback label" });
   });
 
   it("stops reading when the Launchpad identity email changes", async () => {
@@ -385,6 +383,25 @@ describe("Basecamp sign-in and the poller", () => {
     await runDurableObjectAlarm(stub());
     await runDurableObjectAlarm(stub());
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+  });
+
+  it("honors Retry-After when token refresh is rate limited", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const realFetch = bc.fetch;
+    bc.fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
+      return realFetch(input, init);
+    };
+    bc.tokenError = { status: 429, body: "slow down", retryAfter: "120" };
+    const before = Date.now();
+
+    await runDurableObjectAlarm(stub());
+
+    const status = await stub().status();
+    expect((await env.DB.prepare("SELECT status_detail FROM accounts").first())!.status_detail).toContain("429");
+    expect(Date.parse(status.nextReadAt!)).toBeGreaterThanOrEqual(before + 120_000);
   });
 
   it("halts only when Basecamp rejects the refresh grant", async () => {

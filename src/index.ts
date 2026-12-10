@@ -21,7 +21,6 @@ import {
   itemLedger,
   listAccounts,
   listItems,
-  listRules,
   markDisconnected,
   markDone,
   mute,
@@ -184,8 +183,6 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
   }
   const [head, idPart, verb] = parts;
 
-  if (head === "me" && method === "GET") return json({ email });
-
   if (head === "items" && !idPart && method === "GET") {
     const view = (url.searchParams.get("view") ?? "open") as View;
     if (!VIEWS.includes(view)) return json({ error: "view must be open, deferred or processed" }, 400);
@@ -261,8 +258,6 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     }
     return json({ error: "unknown action" }, 404);
   }
-
-  if (head === "rules" && method === "GET") return json({ rules: await listRules(env.DB) });
 
   // In-app setup: the owner enters each platform's OAuth app here, never as a Worker secret.
   if (head === "settings" && !idPart && method === "GET") {

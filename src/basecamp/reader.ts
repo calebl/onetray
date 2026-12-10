@@ -308,7 +308,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       readings: next,
       threads,
       pendingReadings: pendingReadings.size ? [...pendingReadings] : undefined,
-      readAt: pending ? state.readAt : readAt,
+      readAt: pending ? (state.readAt ?? readAt) : readAt,
     },
     notes,
     pending,

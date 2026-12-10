@@ -428,14 +428,6 @@ export async function itemLedger(db: D1Database, id: number): Promise<Array<Reco
   return r.results;
 }
 
-export async function listRules(db: D1Database): Promise<Array<Record<string, unknown>>> {
-  const r = await db
-    .prepare("SELECT id, account_id, source, scope, value, label, item_id, created_at FROM rules WHERE user_id = ? AND active = 1 ORDER BY id DESC")
-    .bind(OWNER_ID)
-    .all();
-  return r.results;
-}
-
 export async function newOAuthState(db: D1Database, source: string, state: string): Promise<void> {
   const now = nowIso();
   await db.batch([

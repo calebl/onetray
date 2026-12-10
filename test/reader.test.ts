@@ -274,12 +274,17 @@ describe("limits and edges", () => {
     expect(r.items).toHaveLength(2);
     expect(r.pending).toBe(2);
     expect(Object.keys(state.readings!)).toHaveLength(2);
-    expect(state.readAt).toBeUndefined();
+    expect(state.readAt).toEqual(expect.any(String));
     expect(state.pendingReadings).toEqual(["3", "4"]);
+    const betweenPolls = new Date(Date.parse(state.readAt!) + 1000).toISOString();
     bc.unreads = [];
-    bc.reads = [3, 4].map((n) => note(n, { thread: 10 * n, anchor: 10 * n + 1, unread: false }));
+    bc.reads = [
+      ...[3, 4].map((n) => note(n, { thread: 10 * n, anchor: 10 * n + 1, unread: false })),
+      note(5, { type: "Assignment", thread: 50, unread: false, at: betweenPolls, title: "Arrived between polls" }),
+    ];
     r = await read(40);
-    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:31", "comment:41"]);
+    expect(r.items).toHaveLength(3);
+    expect(r.items.map((i) => i.externalKey)).toEqual(expect.arrayContaining(["comment:31", "comment:41", `reading:5:${betweenPolls}`]));
     expect(state.pendingReadings).toBeUndefined();
   });
 
@@ -289,14 +294,19 @@ describe("limits and edges", () => {
     bc.fail.add("/recordings/20/comments.json");
     let r = await read();
     expect(r.pending).toBe(1);
-    expect(state.readAt).toBeUndefined();
+    expect(state.readAt).toEqual(expect.any(String));
     expect(state.pendingReadings).toEqual(["2"]);
 
+    const betweenPolls = new Date(Date.parse(state.readAt!) + 1000).toISOString();
     bc.fail.clear();
     bc.unreads = [];
-    bc.reads = [note(2, { thread: 20, anchor: 21, unread: false })];
+    bc.reads = [
+      note(2, { thread: 20, anchor: 21, unread: false }),
+      note(3, { type: "Assignment", thread: 30, unread: false, at: betweenPolls, title: "Arrived between polls" }),
+    ];
     r = await read();
-    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:21"]);
+    expect(r.items).toHaveLength(2);
+    expect(r.items.map((i) => i.externalKey)).toEqual(expect.arrayContaining(["comment:21", `reading:3:${betweenPolls}`]));
     expect(state.pendingReadings).toBeUndefined();
   });
 

@@ -120,6 +120,9 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 A mismatch halts the account (status `reauth`): it reads nothing until the owner signs in again.
 A refused access token (401) is refreshed once. Basecamp's `invalid_grant` response halts the
 account for sign-in again; network, rate-limit and server failures keep the account retrying.
+If two Basecamp sign-ins for the same identity finish at the same moment, the poller keeps the
+last committed grant. The Accounts row may briefly show the other attempt's label until the next
+sign-in, or its connection timestamp until a later sign-in or successful read updates account status.
 
 ## The Basecamp source
 
