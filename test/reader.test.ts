@@ -7,6 +7,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { BasecampApi } from "../src/basecamp/api";
 import { parseReading, readSeat, type Seat, type SeatState } from "../src/basecamp/reader";
+import type { BcReading } from "../src/basecamp/types";
 import { htmlToText } from "../src/util";
 import { ACCOUNT, AGENT, APP, CLIENT, comment, FakeBasecamp, HREF, JANE, line, MENTION_OWNER, note, OWNER, PROJECT } from "./fake-basecamp";
 
@@ -33,10 +34,38 @@ beforeEach(() => {
 });
 
 describe("parseReading", () => {
-  it("takes bucket and thread from subscription_url and the anchor from readable_identifier", () => {
-    expect(parseReading(note(5, { thread: 40, anchor: 41 }))).toEqual({ bucket: String(PROJECT), thread: 40, anchor: 41, path: "todos" });
-    expect(parseReading(note(6, { thread: 77, anchor: 9, path: "chats", section: "chats" })).path).toBe("chats");
-    expect(parseReading(note(7, { path: "circles", section: "pings" })).path).toBe("circles");
+  it("takes Basecamp bucket, recording, anchor and path fields from literal API payloads", () => {
+    const todo = {
+      id: 5,
+      subscription_url: "https://3.basecampapi.com/12345/buckets/98765/recordings/40/subscription.json",
+      readable_identifier: "Z2lkOi8vYmMzL1JlY29yZGluZy80MQ==",
+      app_url: "https://3.basecamp.com/12345/buckets/98765/todos/40#__recording_41",
+    } satisfies BcReading;
+    const chat = {
+      id: 6,
+      section: "chats",
+      subscription_url: "https://3.basecampapi.com/12345/buckets/555/recordings/77/subscription.json",
+      readable_identifier: "Z2lkOi8vYmMzL1JlY29yZGluZy85",
+      app_url: "https://3.basecamp.com/12345/buckets/555/chats/77@9",
+    } satisfies BcReading;
+    const ping = {
+      id: 7,
+      section: "pings",
+      subscription_url: "https://3.basecampapi.com/12345/buckets/555/recordings/88/subscription.json",
+      readable_identifier: "",
+      app_url: "https://3.basecamp.com/12345/circles/555",
+    } satisfies BcReading;
+    const fallback = {
+      id: 8,
+      subscription_url: "https://3.basecampapi.com/12345/buckets/98765/recordings/40/subscription.json",
+      readable_identifier: "not-base64",
+      app_url: "https://3.basecamp.com/12345/buckets/98765/todos/40#__recording_42",
+    } satisfies BcReading;
+
+    expect(parseReading(todo)).toEqual({ bucket: "98765", thread: 40, anchor: 41, path: "todos" });
+    expect(parseReading(chat)).toEqual({ bucket: "555", thread: 77, anchor: 9, path: "chats" });
+    expect(parseReading(ping)).toEqual({ bucket: "555", thread: 88, anchor: null, path: "circles" });
+    expect(parseReading(fallback)).toEqual({ bucket: "98765", thread: 40, anchor: 42, path: "todos" });
   });
 });
 

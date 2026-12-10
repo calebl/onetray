@@ -227,9 +227,13 @@ async function verb(it, name, body = {}) {
   render();
   try {
     await api(`items/${it.id}/${name}`, body);
+    state.items = name === "mute" || name === "undo" ? [] : state.items.filter((item) => item.id !== it.id);
+    state.hasMore = false;
+    state.sel = Math.min(state.sel, Math.max(state.items.length - 1, 0));
     state.open.delete(it.id);
     state.opened.delete(it.id);
     state.menu = null;
+    render();
     await load();
   } catch (e) {
     banner(e.message);

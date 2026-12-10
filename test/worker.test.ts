@@ -192,7 +192,7 @@ describe("Basecamp sign-in and the poller", () => {
     const failedStub = {
       stageSignIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
       commitSignIn: vi.fn(async () => {}),
-      cancelSignIn: vi.fn(async () => {}),
+      cancelSignIn: vi.fn(async () => false),
       disconnect: vi.fn(async () => {}),
     };
     const failingEnv = new Proxy(env, {
@@ -206,7 +206,7 @@ describe("Basecamp sign-in and the poller", () => {
     });
     const back = await worker.fetch(request, failingEnv);
     expect(back.status).toBe(502);
-    expect(failedStub.disconnect).toHaveBeenCalledOnce();
+    expect(failedStub.disconnect).not.toHaveBeenCalled();
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
   });
 
@@ -264,9 +264,9 @@ describe("Basecamp sign-in and the poller", () => {
     const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
     bc.accounts = [{ ...bc.accounts[0]!, name: "Replacement account" }];
     const failedStub = {
-      stageSignIn: vi.fn(async () => {}),
-      commitSignIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
-      cancelSignIn: vi.fn(async () => {}),
+      stageSignIn: vi.fn(async (_input: unknown, _attempt: string) => {}),
+      commitSignIn: vi.fn(async (_attempt: string) => { throw new Error("storage unavailable"); }),
+      cancelSignIn: vi.fn(async (_attempt: string) => true),
     };
     const failingEnv = new Proxy(env, {
       get(target, property) {
@@ -279,8 +279,36 @@ describe("Basecamp sign-in and the poller", () => {
     });
     const back = await worker.fetch(request, failingEnv);
     expect(back.status).toBe(502);
-    expect(failedStub.cancelSignIn).toHaveBeenCalledOnce();
+    const attempt = failedStub.stageSignIn.mock.calls[0]![1];
+    expect(failedStub.commitSignIn).toHaveBeenCalledWith(attempt);
+    expect(failedStub.cancelSignIn).toHaveBeenCalledWith(attempt);
     expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
+  });
+
+  it("a superseded callback does not roll back another staged attempt", async () => {
+    await signIn();
+    const start = await call("/oauth/basecamp/start");
+    const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
+    bc.accounts = [{ ...bc.accounts[0]!, name: "Newer account" }];
+    const supersededStub = {
+      stageSignIn: vi.fn(async () => {}),
+      commitSignIn: vi.fn(async () => { throw new Error("this sign-in attempt was superseded"); }),
+      cancelSignIn: vi.fn(async () => false),
+      disconnect: vi.fn(async () => {}),
+    };
+    const supersededEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "ACCOUNT") return { idFromName: () => ({}), get: () => supersededStub };
+        return Reflect.get(target, property);
+      },
+    });
+    const request = new Request(`${ORIGIN}/oauth/basecamp/callback?code=newer&state=${oauthState}`, {
+      headers: { "cf-access-jwt-assertion": await jwt({}) },
+    });
+
+    expect((await worker.fetch(request, supersededEnv)).status).toBe(502);
+    expect(supersededStub.disconnect).not.toHaveBeenCalled();
+    expect(await env.DB.prepare("SELECT status, label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "ok", label: "Newer account" });
   });
 
   it("stops reading when the Launchpad identity email changes", async () => {
@@ -438,16 +466,37 @@ describe("Basecamp sign-in and the poller", () => {
       identityName: "Owner Example",
       identityEmail: "owner@example.com",
       seats: [{ accountId: seat.id, name: seat.name, href: seat.href, appHref: seat.app_href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
-    });
+    }, "staged-attempt");
 
     const listed = (await (await call("/api/accounts")).json()) as { accounts: Array<Record<string, any>> };
     expect(listed.accounts[0]).toMatchObject({ status: "ok", poller: { connected: false, pendingSignIn: true } });
     await worker.scheduled(createScheduledController(), env);
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
 
-    await stub().commitSignIn();
+    await stub().commitSignIn("staged-attempt");
     expect(await stub().status()).toMatchObject({ connected: true, pendingSignIn: false });
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+  });
+
+  it("only the latest OAuth attempt can commit or cancel its staged grant", async () => {
+    await signIn();
+    const seat = bc.accounts[0]!;
+    const input = {
+      accountId: ACCOUNT_ID,
+      token: { access_token: "new-access", refresh_token: "new-refresh", expires_in: 1209600 },
+      identityId: String(IDENTITY.id),
+      identityName: "Owner Example",
+      identityEmail: "owner@example.com",
+      seats: [{ accountId: seat.id, name: "Newest account", href: seat.href, appHref: seat.app_href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
+    };
+    await stub().stageSignIn({ ...input, seats: [{ ...input.seats[0]!, name: "Older account" }] }, "older-attempt");
+    await stub().stageSignIn(input, "newer-attempt");
+
+    await expect(stub().commitSignIn("older-attempt")).rejects.toThrow(/superseded/);
+    expect(await stub().cancelSignIn("older-attempt")).toBe(false);
+    await stub().commitSignIn("newer-attempt");
+
+    expect(await stub().status()).toMatchObject({ connected: true, pendingSignIn: false, seats: ["Newest account"] });
   });
 
   it("the Accounts list reconciles a connected row whose poller grant is gone", async () => {

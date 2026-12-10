@@ -57,6 +57,7 @@ export interface ConnectInput {
 }
 
 interface PendingSignIn {
+  attempt: string;
   grant: string;
   accountId: string;
   identityId: string;
@@ -81,6 +82,7 @@ export interface PollerStatus {
 export class AccountPoller extends DurableObject<Env> {
   private operation: Promise<void> = Promise.resolve();
   private connectionRevision = 0;
+  private pendingAttempt: string | null | undefined;
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const result = this.operation.then(work, work);
@@ -128,11 +130,12 @@ export class AccountPoller extends DurableObject<Env> {
     return this.saveGrant(await refreshToken(this.env, app, grant.refresh!), grant.refresh);
   }
 
-  async stageSignIn(input: ConnectInput): Promise<void> {
+  async stageSignIn(input: ConnectInput, attempt: string): Promise<void> {
     return this.serialize(async () => {
       if (input.seats.length > MAX_SEATS) throw new Error(`a Basecamp sign-in may contain at most ${MAX_SEATS} accounts`);
       const now = Date.now();
       const pending: PendingSignIn = {
+        attempt,
         grant: await seal(this.env.TOKEN_KEY, JSON.stringify(this.newGrant(input.token))),
         accountId: input.accountId,
         identityId: input.identityId,
@@ -143,15 +146,16 @@ export class AccountPoller extends DurableObject<Env> {
         alarm: now + 500,
       };
       await this.ctx.storage.put("pending-signin", pending);
+      this.pendingAttempt = attempt;
     });
   }
 
-  async commitSignIn(): Promise<void> {
-    ++this.connectionRevision;
+  async commitSignIn(attempt: string): Promise<void> {
+    if (this.pendingAttempt === undefined || this.pendingAttempt === attempt) ++this.connectionRevision;
     return this.serialize(async () => {
       await this.ctx.storage.transaction(async (storage) => {
         const pending = await storage.get<PendingSignIn>("pending-signin");
-        if (!pending) throw new Error("no sign-in is ready to commit");
+        if (!pending || pending.attempt !== attempt) throw new Error("this sign-in attempt was superseded");
         const old = await storage.get<Meta>("meta");
         const meta: Meta = {
           accountId: pending.accountId,
@@ -172,15 +176,25 @@ export class AccountPoller extends DurableObject<Env> {
         await storage.delete("pending-signin");
         await storage.setAlarm(pending.alarm);
       });
+      this.pendingAttempt = null;
     });
   }
 
-  async cancelSignIn(): Promise<void> {
+  async cancelSignIn(attempt: string): Promise<boolean> {
     return this.serialize(async () => {
-      await this.ctx.storage.delete("pending-signin");
-      if ((await this.ctx.storage.get<string>("grant")) && (await this.meta()) && (await this.ctx.storage.getAlarm()) === null) {
-        await this.ctx.storage.setAlarm(Date.now() + 1000);
+      const cancelled = await this.ctx.storage.transaction(async (storage) => {
+        const pending = await storage.get<PendingSignIn>("pending-signin");
+        if (!pending || pending.attempt !== attempt) return false;
+        await storage.delete("pending-signin");
+        return true;
+      });
+      if (cancelled) {
+        this.pendingAttempt = null;
+        if ((await this.ctx.storage.get<string>("grant")) && (await this.meta()) && (await this.ctx.storage.getAlarm()) === null) {
+          await this.ctx.storage.setAlarm(Date.now() + 1000);
+        }
       }
+      return cancelled;
     });
   }
 
@@ -236,6 +250,7 @@ export class AccountPoller extends DurableObject<Env> {
     return this.serialize(async () => {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
+      this.pendingAttempt = null;
     });
   }
 

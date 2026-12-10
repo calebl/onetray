@@ -120,9 +120,10 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
     await ensureOwner(env.DB, ownerEmail);
     const existing = await getAccount(env.DB, id);
     const stub = pollerStub(env, id);
+    const attempt = randomToken();
     let accountSaved = false;
     try {
-      await stub.stageSignIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats });
+      await stub.stageSignIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats }, attempt);
       await upsertAccount(env.DB, {
         id,
         source: "basecamp",
@@ -133,11 +134,13 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
         hookPath: randomToken(),
       });
       accountSaved = true;
-      await stub.commitSignIn();
+      await stub.commitSignIn(attempt);
     } catch (e) {
+      let ownsAttempt = false;
       try {
-        await stub.cancelSignIn();
+        ownsAttempt = await stub.cancelSignIn(attempt);
       } catch {}
+      if (!ownsAttempt) throw e;
       if (accountSaved) {
         if (existing) await restoreAccount(env.DB, existing);
         else await deleteAccount(env.DB, id);
