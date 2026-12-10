@@ -258,6 +258,28 @@ describe("limits and edges", () => {
     expect(retryAfterSeconds("later", 0)).toBeNull();
   });
 
+  it("never sends bearer tokens outside Basecamp API endpoints", async () => {
+    const sent: string[] = [];
+    const api = new BasecampApi("secret-token", "onetray-test (test@example.com)", 10, async (url) => {
+      sent.push(url);
+      return Response.json({});
+    });
+    await expect(api.get("https://evil.example/profile.json")).rejects.toThrow(/refused outside Basecamp/);
+    await expect(api.get("http://3.basecampapi.com/1/my/profile.json")).rejects.toThrow(/refused outside Basecamp/);
+    await expect(api.get("https://launchpad.37signals.com/steal")).rejects.toThrow(/refused outside Basecamp/);
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses pagination links that leave the API origin", async () => {
+    const sent: string[] = [];
+    const api = new BasecampApi("secret-token", "onetray-test (test@example.com)", 10, async (url) => {
+      sent.push(url);
+      return Response.json([], { headers: { link: '<https://evil.example/next>; rel="next"' } });
+    });
+    await expect(api.all("https://3.basecampapi.com/1/projects.json")).rejects.toThrow(/pagination left Basecamp origin/);
+    expect(sent).toEqual(["https://3.basecampapi.com/1/projects.json"]);
+  });
+
   it("Basecamp's own notifications are ignored", async () => {
     bc.unreads = [note(1, { type: "BoostReport" }), note(2, { type: "Bulletin" }), note(3, { type: "Onboarding" })];
     const r = await read();

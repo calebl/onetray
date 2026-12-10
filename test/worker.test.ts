@@ -127,6 +127,24 @@ describe("the Access gate", () => {
   });
 });
 
+describe("route shapes", () => {
+  it("does not execute routes with trailing segments", async () => {
+    bc.unreads = [note(70, { type: "Assignment", thread: 700 })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const item = await env.DB.prepare("SELECT id FROM items").first<{ id: number }>();
+
+    expect((await call("/oauth/basecamp/start/extra")).status).toBe(404);
+    expect((await call(`/api/items/${item!.id}/done/extra`, { method: "POST", body: "{}" })).status).toBe(404);
+    expect((await call(`/api/accounts/${ACCOUNT_ID}/read/extra`, { method: "POST", body: "{}" })).status).toBe(404);
+    expect((await call("/api/settings/agents/extra", { method: "POST", body: JSON.stringify({ emails: "other@example.com" }) })).status).toBe(404);
+    expect((await call("/api/doctor/extra")).status).toBe(404);
+
+    expect((await env.DB.prepare("SELECT state FROM items WHERE id = ?").bind(item!.id).first())!.state).toBe("open");
+    expect(((await (await call("/api/settings")).json()) as { agent_emails: string[] }).agent_emails).toEqual(["agent@example.com"]);
+  });
+});
+
 describe("Basecamp sign-in and the poller", () => {
   it("signs in, reads the owner's notifications into the tray, and keeps no token in D1", async () => {
     bc.unreads = [note(2, { thread: 20, anchor: 21 }), note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
@@ -733,6 +751,7 @@ describe("webhooks and the cron", () => {
     const row = await env.DB.prepare("SELECT hook_path FROM accounts").first<{ hook_path: string }>();
     expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/wrong`, { method: "POST", body: "{}" })).status).toBe(404);
     expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/nobody/${row!.hook_path}`, { method: "POST", body: "{}" })).status).toBe(404);
+    expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/${row!.hook_path}/extra`, { method: "POST", body: "{}" })).status).toBe(404);
     await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.setAlarm(Date.now() + 60_000));
     const hit = await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/${row!.hook_path}`, {
       method: "POST",
@@ -742,6 +761,32 @@ describe("webhooks and the cron", () => {
     const at = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.getAlarm());
     expect(at! - Date.now()).toBeLessThan(10_000);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0); // a hook never makes an item
+  });
+
+  it("redacts the webhook capability from failure logs", async () => {
+    await signIn();
+    const row = await env.DB.prepare("SELECT hook_path FROM accounts").first<{ hook_path: string }>();
+    const failingEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "ACCOUNT") {
+          return {
+            idFromName: () => ({}),
+            get: () => ({ wake: async () => { throw new Error("wake failed"); } }),
+          };
+        }
+        return Reflect.get(target, property);
+      },
+    });
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await worker.fetch(new Request(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/${row!.hook_path}`, { method: "POST" }), failingEnv);
+      expect(response.status).toBe(500);
+      const output = logged.mock.calls.flat().join(" ");
+      expect(output).toContain(`/hooks/basecamp/${ACCOUNT_ID}/[redacted]`);
+      expect(output).not.toContain(row!.hook_path);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("checks the current identity before registering any webhook", async () => {

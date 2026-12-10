@@ -56,7 +56,7 @@ function page(title: string, body: string, status = 200): Response {
 async function hooks(request: Request, env: Env, parts: string[]): Promise<Response> {
   // /hooks/basecamp/<account id>/<random path segment>
   const [source, accountId, secret] = parts;
-  if (request.method !== "POST" || source !== "basecamp" || !accountId || !secret) return new Response("not found", { status: 404 });
+  if (parts.length !== 3 || request.method !== "POST" || source !== "basecamp" || !accountId || !secret) return new Response("not found", { status: 404 });
   const acct = await getAccount(env.DB, accountId);
   if (!acct || acct.status === "disconnected" || !acct.hook_path || !sameSecret(secret, acct.hook_path)) {
     return new Response("not found", { status: 404 });
@@ -183,7 +183,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
   }
   const [head, idPart, verb] = parts;
 
-  if (head === "items" && !idPart && method === "GET") {
+  if (parts.length === 1 && head === "items" && method === "GET") {
     const view = (url.searchParams.get("view") ?? "open") as View;
     if (!VIEWS.includes(view)) return json({ error: "view must be open, deferred or processed" }, 400);
     const offset = Number(url.searchParams.get("offset") ?? "0");
@@ -197,14 +197,14 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     return json({ items: page.slice(0, limit), counts: n, offset, limit, has_more: page.length > limit });
   }
 
-  if (head === "items" && idPart) {
+  if (head === "items" && idPart && (parts.length === 2 || parts.length === 3)) {
     const id = Number(idPart);
     if (!Number.isInteger(id)) return json({ error: "bad item id" }, 400);
-    if (!verb && method === "GET") {
+    if (parts.length === 2 && method === "GET") {
       const item = await getItem(env.DB, id);
       return item ? json({ item, ledger: await itemLedger(env.DB, id) }) : json({ error: "no such item" }, 404);
     }
-    if (method !== "POST") return json({ error: "method not allowed" }, 405);
+    if (parts.length !== 3 || method !== "POST") return json({ error: "method not allowed" }, 405);
     const b = await body(request);
     if (verb === "done") {
       const via = b.via === undefined ? "tray" : String(b.via);
@@ -221,7 +221,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     return json({ ok: true });
   }
 
-  if (head === "accounts" && !idPart && method === "GET") {
+  if (parts.length === 1 && head === "accounts" && method === "GET") {
     const rows = await listAccounts(env.DB);
     const out = await Promise.all(
       rows.map(async (a) => {
@@ -241,7 +241,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     return json({ accounts: out });
   }
 
-  if (head === "accounts" && idPart && method === "POST") {
+  if (parts.length === 3 && head === "accounts" && idPart && method === "POST") {
     const acct = await getAccount(env.DB, idPart);
     if (!acct) return json({ error: "no such account" }, 404);
     const stub = pollerStub(env, acct.id);
@@ -260,21 +260,21 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
   }
 
   // In-app setup: the owner enters each platform's OAuth app here, never as a Worker secret.
-  if (head === "settings" && !idPart && method === "GET") {
+  if (parts.length === 1 && head === "settings" && method === "GET") {
     return json({ ...(await publicSettings(env)), basecamp_redirect_uri: redirectUri(env) });
   }
-  if (head === "settings" && idPart === "basecamp" && method === "POST") {
+  if (parts.length === 2 && head === "settings" && idPart === "basecamp" && method === "POST") {
     if (!env.TOKEN_KEY) return json({ error: "TOKEN_KEY is not set on the Worker" }, 503);
     const b = await body(request);
     await saveBasecampApp(env, email, String(b.client_id ?? ""), String(b.client_secret ?? ""));
     return json({ ok: true, ...(await publicSettings(env)) });
   }
-  if (head === "settings" && idPart === "agents" && method === "POST") {
+  if (parts.length === 2 && head === "settings" && idPart === "agents" && method === "POST") {
     const b = await body(request);
     return json({ ok: true, agent_emails: await saveAgentEmails(env, email, String(b.emails ?? "")) });
   }
 
-  if (head === "doctor" && method === "GET") {
+  if (parts.length === 1 && head === "doctor" && method === "GET") {
     const accounts = await listAccounts(env.DB);
     const settings = await publicSettings(env);
     return json({
@@ -303,15 +303,16 @@ export default {
         const who = await viewer(request, env);
         if (!who) return parts[0] === "api" ? json({ error: "forbidden" }, 403) : new Response("forbidden", { status: 403 });
         if (parts[0] === "api") return await api(request, env, parts.slice(1), who.email);
-        if (parts[1] === "basecamp" && parts[2] === "start" && request.method === "GET") return await startBasecamp(env);
-        if (parts[1] === "basecamp" && parts[2] === "callback" && request.method === "GET") return await basecampCallback(request, env, who.email);
+        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "start" && request.method === "GET") return await startBasecamp(env);
+        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "callback" && request.method === "GET") return await basecampCallback(request, env, who.email);
         return new Response("not found", { status: 404 });
       }
       return env.ASSETS.fetch(request);
     } catch (e) {
       if (e instanceof VerbError) return json({ error: e.message }, e.status);
       if (e instanceof SettingsError) return json({ error: e.message }, 400);
-      console.log(`${request.method} ${url.pathname}: ${(e as Error).message}`);
+      const path = parts[0] === "hooks" ? `/${parts.slice(0, 3).join("/")}/[redacted]` : url.pathname;
+      console.log(`${request.method} ${path}: ${(e as Error).message}`);
       return json({ error: "internal error" }, 500);
     }
   },

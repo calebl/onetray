@@ -7,6 +7,7 @@
 import type { BcAuthorization, BcComment, BcLine, BcPerson, BcProject, BcReadings, BcWebhook } from "./types";
 
 export const LAUNCHPAD = "https://launchpad.37signals.com";
+const BASECAMP_API = "https://3.basecampapi.com";
 
 export class BasecampError extends Error {
   constructor(
@@ -61,9 +62,14 @@ export class BasecampApi {
   }
 
   private async call(method: string, url: string, body?: unknown): Promise<{ data: unknown; next: string | null }> {
+    const target = new URL(url);
+    const launchpadAuthorization = method === "GET" && body === undefined && target.origin === LAUNCHPAD && target.pathname === "/authorization.json";
+    if (target.origin !== BASECAMP_API && !launchpadAuthorization) {
+      throw new BasecampError(`${method} refused outside Basecamp`, 0);
+    }
     if (this.used >= this.budget) throw new BudgetSpent();
     this.used++;
-    const res = await this.fetcher(url, {
+    const res = await this.fetcher(target.href, {
       method,
       headers: {
         authorization: `Bearer ${this.token}`,
@@ -73,7 +79,7 @@ export class BasecampApi {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const where = `${method} ${new URL(url).pathname}`;
+    const where = `${method} ${target.pathname}`;
     if (!res.ok) {
       throw new BasecampError(`${where}: HTTP ${res.status}`, res.status, retryAfterSeconds(res.headers.get("retry-after")));
     }
@@ -87,7 +93,10 @@ export class BasecampApi {
         throw new BasecampError(`${where}: unreadable JSON`, res.status);
       }
     }
-    return { data, next: nextLink(res.headers.get("link")) };
+    const linked = nextLink(res.headers.get("link"));
+    const next = linked ? new URL(linked, target).href : null;
+    if (next && new URL(next).origin !== target.origin) throw new BasecampError(`${where}: pagination left Basecamp origin`, 0);
+    return { data, next };
   }
 
   async get<T>(url: string): Promise<T> {
