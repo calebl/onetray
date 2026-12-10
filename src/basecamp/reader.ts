@@ -106,6 +106,7 @@ function role(p: BcPerson | undefined, agents: string[]): AuthorRole {
 
 export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, opts: ReadOptions): Promise<SeatRead> {
   const reserve = opts.reserve ?? 3;
+  const readAt = new Date().toISOString();
   const data = await api.readings(seat.href); // a failed read throws: nothing moves, the next read retries
   const byId = new Map<number, BcReading>();
   for (const r of data.reads ?? []) byId.set(r.id, r);
@@ -144,6 +145,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       ...person(r.creator),
       title: oneLine(r.title || text || "(untitled)"),
       text,
+      textIsExcerpt: true,
       url: r.app_url ?? null,
       containerId: w.bucket,
       containerName: r.bucket_name ?? null,
@@ -163,6 +165,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     authorRole: "unknown",
     title: "More in this thread",
     text: "more in this thread than onetray read - open in Basecamp",
+    textIsExcerpt: false,
     url: r.app_url ?? null,
     containerId: w.bucket,
     containerName: r.bucket_name ?? null,
@@ -187,6 +190,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       ...person(c.creator),
       title: oneLine(what === "comment" ? c.parent?.title || r.title || text : r.title || text || "(chat)"),
       text,
+      textIsExcerpt: false,
       url: c.app_url ?? r.app_url ?? null,
       containerId: w.bucket,
       containerName: c.bucket?.name ?? r.bucket_name ?? null,
@@ -198,10 +202,10 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   /**
    * The thread's new comments (or a chat's new lines) since its cursor, one item each; the owner's own are
    * read past, never listed. A thread's first read starts at the notification's first unread entry (its
-   * anchor) or, when it names none, at when it became unread. A notification that names an entry the
+   * anchor) or, when it names none, at its unread time or the previous read boundary. A notification that names an entry the
    * cursor already passed (a late @mention) lists that entry again: its key makes it the same item.
    */
-  const readThread = async (r: BcReading, w: Where, chat: boolean, unread: boolean): Promise<NewItem[]> => {
+  const readThread = async (r: BcReading, w: Where, chat: boolean, active: boolean): Promise<NewItem[]> => {
     const key = `${w.bucket}:${w.thread}`;
     const cursor = threads[key];
     const anchored = w.anchor !== null && w.anchor !== w.thread;
@@ -211,7 +215,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     let since: string | null = null;
     if (cursor === undefined) {
       if (anchored) start = w.anchor! - 1;
-      else since = r.unread_at ?? null;
+      else since = r.unread_at ?? state.readAt ?? null;
     }
     let page = cache.get(key);
     if (!page) {
@@ -222,8 +226,8 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     }
     const entries = page.entries;
     const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);
-    if (cursor === undefined && !unread) {
-      threads[key] = newest; // a read notification's thread with no cursor: its history, seeded
+    if (cursor === undefined && !active) {
+      threads[key] = newest;
       return [];
     }
     const ping = r.section === "pings" || w.path === "circles";
@@ -245,8 +249,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     }
     threads[key] = Math.max(cursor ?? 0, newest, start);
     if (page.truncated) out.push(truncatedItem(r, w));
-    // An unread notification whose thread shows nothing new (a removed comment, an edit) is still listed once.
-    if (out.length === 0 && unread && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
+    if (out.length === 0 && active && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
     return out;
   };
 
@@ -255,12 +258,14 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const s = stamp(r);
     const prev = cursors[id];
     const unread = !!r.unread_at;
+    const afterLastRead = !!state.readAt && Date.parse(s) > Date.parse(state.readAt);
+    const active = unread || afterLastRead;
     if (QUIET.has(r.type ?? "") || prev === s) {
       next[id] = s;
       continue;
     }
-    if (prev === undefined && !unread) {
-      next[id] = s; // a read notification never seen: history (the first read, or one that fell out and came back)
+    if (prev === undefined && !active) {
+      next[id] = s;
       seeded++;
       continue;
     }
@@ -269,8 +274,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const thread = !!w.bucket && w.thread !== null && (chat || r.type === "Comment" || r.type === "Mention" ||
       (w.anchor !== null && w.anchor !== w.thread));
     if (!thread) {
-      // A notification about the recording itself (an assignment, a new message, a check-in): one item while unread.
-      if (unread) items.push(readingItem(r, w));
+      if (active) items.push(readingItem(r, w));
       next[id] = s;
       continue;
     }
@@ -280,7 +284,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       continue;
     }
     try {
-      items.push(...(await readThread(r, w, chat, unread)));
+      items.push(...(await readThread(r, w, chat, active)));
       next[id] = s;
     } catch (e) {
       if (prev !== undefined) next[id] = prev; // a failed read keeps the cursor: the next read retries
@@ -290,5 +294,5 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   }
   if (seeded) notes.push(`${seeded} read notification(s) seeded, not listed`);
   if (pending) notes.push(`${pending} notification(s) left for the next read`);
-  return { items, state: { readings: next, threads, readAt: new Date().toISOString() }, notes, pending, failed };
+  return { items, state: { readings: next, threads, readAt: pending ? state.readAt ?? readAt : readAt }, notes, pending, failed };
 }

@@ -34,6 +34,7 @@ function item(key: string, o: Partial<NewItem> = {}): NewItem {
     authorRole: "team",
     title: "Re: Launch plan",
     text: "see https://github.com/acme/site/pull/12 and acme/site#13",
+    textIsExcerpt: false,
     url: "https://3.basecamp.com/1/buckets/5/todos/20#__recording_21",
     containerId: "5",
     containerName: "Leto",
@@ -106,6 +107,11 @@ describe("insertItems", () => {
     expect(people.results.every((row) => row.user_id === "owner")).toBe(true);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE user_id = 'owner' AND item_id = ?").bind(await idOf("comment:21")).first<{ n: number }>())!.n).toBe(6);
     expect(await itemLedger(env.DB, await idOf("comment:21"))).toMatchObject([{ event: "received" }]);
+  });
+
+  it("stores whether an item's text is an excerpt", async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("reading:23", { textIsExcerpt: true })]);
+    expect(await env.DB.prepare("SELECT text_is_excerpt FROM items WHERE external_key = 'reading:23'").first()).toEqual({ text_is_excerpt: 1 });
   });
 
   it("upgrades a stored comment to a mention, once", async () => {

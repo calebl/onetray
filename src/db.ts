@@ -40,6 +40,7 @@ export interface ItemRow {
   author_role: string | null;
   title: string;
   text: string;
+  text_is_excerpt: number;
   url: string | null;
   container_id: string | null;
   container_name: string | null;
@@ -163,9 +164,9 @@ export async function insertItems(db: D1Database, accountId: string, source: str
       db
         .prepare(
           `INSERT INTO items (user_id, account_id, source, account_label, external_key, kind, kind_label, author_id, author_name,
-             author_email, author_role, title, text, url, container_id, container_name, thread_key, created_at, received_at,
+             author_email, author_role, title, text, text_is_excerpt, url, container_id, container_name, thread_key, created_at, received_at,
              state, outcome, processed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
              CASE WHEN ${ruleId} IS NULL THEN 'open' ELSE 'processed' END,
              CASE WHEN ${ruleId} IS NULL THEN NULL ELSE 'skipped' END,
              CASE WHEN ${ruleId} IS NULL THEN NULL ELSE ? END)
@@ -173,7 +174,7 @@ export async function insertItems(db: D1Database, accountId: string, source: str
         )
         .bind(
           OWNER_ID, accountId, source, it.accountLabel, it.externalKey, it.kind, it.kindLabel, it.authorId, it.authorName,
-          it.authorEmail, it.authorRole, it.title, it.text, it.url, it.containerId, it.containerName, it.threadKey, it.createdAt, now,
+          it.authorEmail, it.authorRole, it.title, it.text, it.textIsExcerpt ? 1 : 0, it.url, it.containerId, it.containerName, it.threadKey, it.createdAt, now,
           ...ruleBinds, ...ruleBinds, ...ruleBinds, now,
         ),
       db.prepare(`INSERT INTO ledger (user_id, item_id, event, at) VALUES (?, ${idOf}, 'received', ?)`).bind(OWNER_ID, accountId, it.externalKey, now),

@@ -13,6 +13,7 @@ export interface NewItem {
   authorRole: AuthorRole;
   title: string;
   text: string;
+  textIsExcerpt: boolean;
   url: string | null;
   containerId: string | null;
   containerName: string | null;

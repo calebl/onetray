@@ -47,12 +47,21 @@ describe("the first read", () => {
     bc.setComments(20, [comment(21, { parent: 20 }), comment(22, { parent: 20, content: "<p>first unread</p>" }), comment(23, { parent: 20, who: OWNER }), comment(24, { parent: 20 })]);
     const r = await read();
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22", "comment:24", "reading:3:2026-12-10T10:00:01.000Z"]);
-    expect(r.items[0]).toMatchObject({ kind: "comment", text: "first unread", authorName: "Jane Doe", authorRole: "team", accountLabel: "Honcho Design" });
-    expect(r.items[2]).toMatchObject({ kind: "assignment", kindLabel: "assigned you", title: "Ship the deck" });
+    expect(r.items[0]).toMatchObject({ kind: "comment", text: "first unread", textIsExcerpt: false, authorName: "Jane Doe", authorRole: "team", accountLabel: "Honcho Design" });
+    expect(r.items[2]).toMatchObject({ kind: "assignment", kindLabel: "assigned you", title: "Ship the deck", textIsExcerpt: true });
     expect(threadCalls()).toHaveLength(1); // the read notification's thread is not read
     expect(state.readings).toEqual({ "1": "2026-12-10T10:00:01.000Z", "2": "2026-12-10T10:00:01.000Z", "3": "2026-12-10T10:00:01.000Z" });
     expect(state.threads).toEqual({ [`${PROJECT}:20`]: 24 });
     expect(r.notes).toContain("1 read notification(s) seeded, not listed");
+  });
+
+  it("seeds read history without surfacing notification excerpts or thread history", async () => {
+    bc.reads = [note(1, { type: "Assignment", unread: false }), note(2, { thread: 20, anchor: 21, unread: false })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    const r = await read();
+    expect(r.items).toEqual([]);
+    expect(threadCalls()).toEqual([]);
+    expect(r.notes).toContain("2 read notification(s) seeded, not listed");
   });
 
   it("starts at when the notification became unread when it names no comment", async () => {
@@ -116,6 +125,35 @@ describe("later reads", () => {
     bc.fail.clear();
     r = await read();
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:28"]);
+  });
+
+  it("catches notifications that arrived and were read between polls", async () => {
+    state.readAt = "2026-12-10T10:30:00.000Z";
+    bc.unreads = [];
+    bc.reads = [
+      note(3, { type: "Assignment", thread: 30, unread: false, at: "2026-12-10T11:00:00.000Z", title: "Ship the deck" }),
+      note(4, { thread: 40, anchor: 41, unread: false, at: "2026-12-10T11:01:00.000Z" }),
+    ];
+    bc.setComments(40, [comment(41, { parent: 40, at: "2026-12-10T11:00:30.000Z" })]);
+    const r = await read();
+    expect(r.items.map((i) => [i.externalKey, i.textIsExcerpt])).toEqual([
+      ["reading:3:2026-12-10T11:00:00.000Z", true],
+      ["comment:41", false],
+    ]);
+  });
+
+  it("retries a post-poll read notification whose thread initially fails", async () => {
+    state.readAt = "2026-12-10T10:30:00.000Z";
+    bc.unreads = [];
+    bc.reads = [note(4, { thread: 40, anchor: 41, unread: false, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(40, [comment(41, { parent: 40 })]);
+    bc.fail.add("/recordings/40/comments.json");
+    let r = await read();
+    expect(r.items).toEqual([]);
+    expect(state.readAt).toBe("2026-12-10T10:30:00.000Z");
+    bc.fail.clear();
+    r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:41"]);
   });
 
   it("a notification the owner read in Basecamp still lists new comments, but nothing else", async () => {

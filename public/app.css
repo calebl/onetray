@@ -175,6 +175,7 @@ main {
 .when { color: var(--muted); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .title { grid-column: 2 / span 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .title .excerpt { color: var(--muted); }
+.excerpt-tag { display: inline-block; margin-left: 6px; color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
 .outcome { grid-column: 2 / span 2; font-size: 13px; color: var(--muted); }
 .body { padding: 0 var(--gutter) 12px calc(var(--gutter) + 34px); }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px; }

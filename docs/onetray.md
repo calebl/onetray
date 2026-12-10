@@ -61,19 +61,19 @@ chat line a notification pointed at. Every item carries:
 | `account_id`, `account_label` | the user-scoped connected sign-in (`<user_id>~<source>-<identity id>`), and the account it arrived on (a Basecamp account name) |
 | `kind`, `kind_label` | what happened, in words: `mention` "mentioned you", `comment` "commented", `chat` "wrote in chat", `ping` "wrote in a Ping", `assignment` "assigned you", `completion` "completed", `checkin` "asked you (check-in)", and the notification kinds below |
 | `author_*` | who: id, name, email, and `author_role`: `agent` (a listed agent seat), `client` (the source says they are outside the team), `team`, or `unknown` |
-| `title`, `text` | one line, and the full text as fetched, rendered as text and never as HTML |
+| `title`, `text`, `text_is_excerpt` | one line and text rendered as text, never HTML; comments and chat lines carry full text, while notification-level items carry Basecamp's excerpt and set `text_is_excerpt` |
 | `url` | the deep link back to where it lives |
 | `container_id`, `container_name` | the project (later a repo, a channel, a mail label) |
 | `thread_key` | `<source>:<account>:<container>:<thread>`; used by "mute this thread" and by grouping |
 | `created_at` | the source's time; the list is ordered by it, oldest first, never by arrival |
 | `received_at` | when onetray stored it |
-| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<when it became unread>` |
+| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<activity stamp>` |
 | `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
 | `user_id` | the owner (`owner`) for every row today, so a second user later is a row and an Access policy, not a migration |
 
 The screen shows one list with Open, Deferred and Processed and a source filter. The
-row shows the source mark, who, what, when and one line; expanding it shows the full text,
-where it came from, and the verbs.
+row shows the source mark, who, what, when and one line; expanding it shows the text,
+with notification excerpts visibly marked, where it came from, and the verbs.
 
 ## Verbs and the ledger
 
@@ -130,9 +130,10 @@ documented Basecamp 5 REST endpoints.
 (`unreads`, capped at 100 by Basecamp, and the first page of `reads`). Each notification has a
 cursor: when it last became unread (`unread_at`), else when it changed.
 
-- **First sight.** A read notification never seen before is history: its cursor is seeded and
-  nothing is listed. An unread one never seen before is listed. So the first read after signing
-  in lists what is unread now, and replays nothing already read.
+- **First sight.** On the first read after signing in, read notifications are history: their
+  cursors are seeded and nothing is listed. Unread notifications are listed. On later reads, a
+  notification whose activity stamp is newer than the previous read is processed even if the
+  owner already read it in Basecamp, so downtime loses nothing.
 - **Unchanged** notifications read nothing more.
 - **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
   Ping) runs one read of that thread, and every new comment or line becomes its own item. Each
@@ -148,12 +149,14 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   either cap, every fetched entry becomes an item and onetray adds a visible “more in this
   thread than onetray read - open in Basecamp” item linking back to the thread.
 - **A notification about the recording itself** (an assignment, a completion, a new message, a
-  check-in reminder) is one item while it is unread, keyed by its id and `unread_at`, so it is
-  listed again only when Basecamp marks it unread again.
-- **An unread notification whose thread shows nothing new** (a removed comment) is still listed
+  check-in reminder) is one item when it becomes active, whether still unread or read between
+  polls. Its text is Basecamp's `content_excerpt`, visibly marked as an excerpt, and its link opens
+  the full recording in Basecamp.
+- **An active notification whose thread shows nothing new** (a removed comment) is still listed
   once as itself, so a notification is never lost.
-- **A notification the owner already read in Basecamp** before onetray saw it still lists the
-  new comments and lines of its thread, but nothing else (no notification-level item).
+- **A notification the owner read in Basecamp** before the first poll is seeded as history. One
+  read between later polls is processed normally: thread notifications list new comments and
+  lines, and notification-level activity becomes an excerpt item.
 - **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
@@ -174,14 +177,15 @@ Basecamp webhooks are per project, unsigned, and do not cover Campfire, so they 
 source of items. On the owner's explicit request (Accounts, "Register wake webhooks"), onetray
 registers one per project the owner can add webhooks to, pointing at
 `/hooks/basecamp/<account id>/<random path segment>`. The screen repeats budget-bounded server
-calls automatically, skipping projects already registered and showing progress, so the owner
-clicks once even when a grant has many projects. A delivery to that path only wakes the account's
+calls automatically, skipping projects already registered or remembered as refused and showing
+progress, so the owner clicks once even when a grant has many projects. Projects that answer 403
+or 404 are reported as polling-only. A delivery to that path only wakes the account's
 poller (at most one read per 5 seconds); the payload is never read. Any other path answers 404.
 A missed webhook costs latency, never an item.
 
 ## Storage
 
-D1 (`migrations/0001_init.sql` through `0004_scope_account_ids.sql`):
+D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 
 - `users`: the owner, with the email Access signs in as.
 - `accounts`: one row per connected sign-in, keyed as `<user_id>~<source>-<identity id>`, with
@@ -198,11 +202,13 @@ D1 (`migrations/0001_init.sql` through `0004_scope_account_ids.sql`):
 - `settings` (`migrations/0002_settings.sql`): what the owner enters on the Accounts page, per
   user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
-  (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` enforces user-scoped account ids.
+  (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` enforces user-scoped account ids;
+  `0005_item_text_provenance.sql` records whether stored item text is an excerpt.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification
-cursors and thread cursors per seat, the round-robin seat resume point, and the registered webhook ids.
+cursors and thread cursors per seat, the round-robin seat resume point, and each project's
+registered webhook id or polling-only classification.
 
 ## Hosting
 

@@ -138,9 +138,9 @@ describe("Basecamp sign-in and the poller", () => {
 
     const res = await call("/api/items?view=open");
     const data = (await res.json()) as { items: Array<Record<string, unknown>>; counts: Record<string, number> };
-    expect(data.items.map((i) => [i.kind, i.title, i.author_name, i.account_label])).toEqual([
-      ["comment", "Launch plan", "Jane Doe", "Honcho Design"],
-      ["assignment", "Ship the deck", "Jane Doe", "Honcho Design"],
+    expect(data.items.map((i) => [i.kind, i.title, i.author_name, i.account_label, i.text_is_excerpt])).toEqual([
+      ["comment", "Launch plan", "Jane Doe", "Honcho Design", 0],
+      ["assignment", "Ship the deck", "Jane Doe", "Honcho Design", 1],
     ]);
     expect(data.counts).toEqual({ open: 2, deferred: 0, processed: 0 });
 
@@ -434,6 +434,29 @@ describe("webhooks and the cron", () => {
     expect(left).toBe(0);
     expect(bc.hooks.size).toBe(20);
     expect([...bc.hooks.values()].every((hooks) => hooks.length === 1)).toBe(true);
+  });
+
+  it("remembers refused projects and continues to later addable projects", async () => {
+    const refused = Array.from({ length: 43 }, (_, i) => PROJECT + i);
+    const addable = PROJECT + 100;
+    bc.projects = [...refused.map((id) => ({ id, name: `Refused ${id}` })), { id: addable, name: "Addable" }];
+    bc.failStatus = 403;
+    for (const id of refused) bc.fail.add(`/buckets/${id}/webhooks.json`);
+    await signIn();
+    let calls = 0;
+    let result: Record<string, number> = { left: 1 };
+    do {
+      const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
+      expect(response.status).toBe(200);
+      result = (await response.json()) as Record<string, number>;
+      calls++;
+    } while (result.left > 0 && calls < 10);
+    expect(calls).toBeGreaterThan(1);
+    expect(result).toMatchObject({ added: 1, present: 0, refused: 43, left: 0 });
+    expect([...bc.hooks.values()].flat()).toHaveLength(1);
+    const again = (await (await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" })).json()) as Record<string, number>;
+    expect(again).toMatchObject({ added: 0, present: 1, refused: 43, left: 0 });
+    expect([...bc.hooks.values()].flat()).toHaveLength(1);
   });
 
   it("registers wake webhooks only when the owner asks, once per project", async () => {

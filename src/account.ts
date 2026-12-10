@@ -43,7 +43,7 @@ export interface Meta {
   halted: string | null;
   lastCause: string | null;
   notes: string[];
-  webhooks: Record<string, number>;
+  webhooks: Record<string, number | null>;
   nextSeatIndex: number;
 }
 
@@ -148,7 +148,7 @@ export class AccountPoller extends DurableObject<Env> {
       halted: meta?.halted ?? null,
       notes: meta?.notes ?? [],
       nextReadAt: at ? new Date(at).toISOString() : null,
-      webhooks: Object.keys(meta?.webhooks ?? {}).length,
+      webhooks: Object.values(meta?.webhooks ?? {}).filter((id) => id !== null).length,
     };
   }
 
@@ -299,8 +299,9 @@ export class AccountPoller extends DurableObject<Env> {
       for (let projectIndex = 0; projectIndex < projects.length; projectIndex++) {
         const p = projects[projectIndex]!;
         const key = `${seat.accountId}:${p.id}`;
-        if (meta.webhooks[key]) {
-          out.present++;
+        if (Object.hasOwn(meta.webhooks, key)) {
+          if (meta.webhooks[key] === null) out.refused++;
+          else out.present++;
           continue;
         }
         if (api.remaining() < 2) {
@@ -319,8 +320,11 @@ export class AccountPoller extends DurableObject<Env> {
           }
           await this.ctx.storage.put("meta", meta);
         } catch (e) {
-          if (e instanceof BasecampError && (e.status === 403 || e.status === 404)) out.refused++;
-          else throw e;
+          if (e instanceof BasecampError && (e.status === 403 || e.status === 404)) {
+            meta.webhooks[key] = null;
+            out.refused++;
+            await this.ctx.storage.put("meta", meta);
+          } else throw e;
         }
       }
     }

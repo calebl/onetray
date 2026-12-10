@@ -105,7 +105,8 @@ function rowFor(it, i) {
     el("span", { class: "mark", title: `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}` }, SOURCE_MARK[it.source] || "?"),
     who,
     el("time", { class: "when", datetime: it.created_at, title: fmtFull.format(new Date(it.created_at)) }, when(it.created_at)),
-    el("div", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null),
+    el("div", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null,
+      it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
     state.view === "processed" ? el("div", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? fmtFull.format(new Date(it.processed_at)) : ""}`) : null,
     state.view === "deferred" && it.defer_until ? el("div", { class: "outcome" }, `Until ${fmtFull.format(new Date(it.defer_until))}`) : null,
   );
@@ -145,7 +146,7 @@ function bodyFor(it) {
     it.container_id ? el("button", { onclick: () => muteItem(it, "container") }, `Everything in ${it.container_name || "this project"}`) : null,
   );
   const body = el("div", { class: "body" },
-    el("p", { class: "text" }, it.text || it.title),
+    el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
     el("div", { class: "where" }, `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}${it.container_name ? ` · ${it.container_name}` : ""} · ${fmtFull.format(new Date(it.created_at))}`),
     el("div", { class: "actions" }, acts),
     deferMenu,
@@ -401,7 +402,6 @@ async function loadAccounts(generation = ++state.loadGeneration) {
 }
 
 async function registerWebhooks(id) {
-  let previous = -1;
   let added = 0;
   for (;;) {
     try {
@@ -411,15 +411,10 @@ async function registerWebhooks(id) {
       banner(`Registering wake webhooks… ${completed} project(s) checked${r.left ? `, at least ${r.left} left` : ""}.`);
       if (r.left === 0) {
         banner(null);
-        alert(`Webhooks: ${completed} project(s) checked, ${added} added, ${r.refused} refused.`);
+        alert(`Webhooks: ${completed} project(s) checked, ${added} added; ${r.refused} project(s) can only be polled.`);
         if (state.view === "accounts") loadAccounts();
         return;
       }
-      if (completed <= previous) {
-        banner("Webhook registration made no progress. Try again later.");
-        return;
-      }
-      previous = completed;
     } catch (e) {
       banner(`Webhook registration stopped: ${e.message}`);
       return;
