@@ -44,6 +44,19 @@ Every command takes the Cloudflare API token from the owner's 1Password vault fo
 command only; it is never printed, logged or written to a file:
 
 ```sh
+# Enter the owner's email when prompted.
+CLOUDFLARE_API_TOKEN="$(OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-account-token)" op read 'op://Mate/dash.cloudflare.com API Token/credential')" \
+  npx wrangler secret put OWNER_EMAIL
+
+# Enter the Access application's audience tag when prompted.
+CLOUDFLARE_API_TOKEN="$(OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-account-token)" op read 'op://Mate/dash.cloudflare.com API Token/credential')" \
+  npx wrangler secret put ACCESS_AUD
+
+# Generate the token key directly into Wrangler's stdin; it is never printed or written to a file.
+openssl rand -base64 32 | \
+  CLOUDFLARE_API_TOKEN="$(OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-account-token)" op read 'op://Mate/dash.cloudflare.com API Token/credential')" \
+  npx wrangler secret put TOKEN_KEY
+
 # schema changes first, before deploying code that needs them
 CLOUDFLARE_API_TOKEN="$(OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-account-token)" op read 'op://Mate/dash.cloudflare.com API Token/credential')" \
   npx wrangler d1 migrations apply onetray --remote

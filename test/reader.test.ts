@@ -11,7 +11,7 @@ import type { BcReading } from "../src/basecamp/types";
 import { htmlToText } from "../src/util";
 import { ACCOUNT, AGENT, APP, CLIENT, comment, FakeBasecamp, HREF, JANE, line, MENTION_OWNER, note, OWNER, PROJECT } from "./fake-basecamp";
 
-const seat: Seat = { accountId: ACCOUNT, name: "Honcho Design", href: HREF, appHref: APP, personId: OWNER.id, personSgid: "sgid-owner" };
+const seat: Seat = { accountId: ACCOUNT, name: "Honcho Design", href: HREF, personId: OWNER.id, personSgid: "sgid-owner" };
 const opts = { agentEmails: ["agent@example.com"] };
 
 let bc: FakeBasecamp;

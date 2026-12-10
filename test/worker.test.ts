@@ -22,6 +22,26 @@ function jwtBase64url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+function decodeBase64(value: string): Uint8Array {
+  const standard = value.replace(/-/g, "+").replace(/_/g, "/");
+  const decoded = atob(standard + "=".repeat((4 - (standard.length % 4)) % 4));
+  return Uint8Array.from(decoded, (char) => char.charCodeAt(0));
+}
+
+async function decryptStored(value: string, rawKey = decodeBase64(env.TOKEN_KEY!)): Promise<string> {
+  const [version, iv, ciphertext, extra] = value.split(".");
+  if (version !== "v1" || !iv || !ciphertext || extra) throw new Error("invalid sealed value");
+  const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: decodeBase64(iv) }, key, decodeBase64(ciphertext));
+  return new TextDecoder().decode(plain);
+}
+
+function tamper(value: string): string {
+  const parts = value.split(".");
+  parts[2] = `${parts[2]![0] === "A" ? "B" : "A"}${parts[2]!.slice(1)}`;
+  return parts.join(".");
+}
+
 async function jwt(claims: Record<string, unknown>): Promise<string> {
   const enc = (o: unknown) => jwtBase64url(new TextEncoder().encode(JSON.stringify(o)));
   const head = enc({ alg: "RS256", kid: jwk.kid, typ: "JWT" });
@@ -168,6 +188,8 @@ describe("Basecamp sign-in and the poller", () => {
     const stored = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get<string>("grant"));
     expect(stored).toMatch(/^v1\./);
     expect(stored).not.toContain("access-1");
+    expect(JSON.parse(await decryptStored(stored!))).toMatchObject({ access: "access-1", refresh: "refresh-1" });
+    await expect(decryptStored(stored!, new Uint8Array(32).fill(7))).rejects.toThrow();
 
     // A second read with nothing new adds nothing; the alarm keeps itself armed.
     expect(await runDurableObjectAlarm(stub())).toBe(true);
@@ -524,17 +546,36 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
   });
 
-  it("a failed read keeps every cursor and records the cause", async () => {
+  it("a failed read keeps established seat and thread cursors", async () => {
+    seats(2);
+    const [first, second] = bc.accounts;
+    bc.seatReadings.set(first!.id, { unreads: [note(4, { thread: 40, anchor: 41 })], reads: [] });
+    bc.seatReadings.set(second!.id, { unreads: [note(104, { type: "Assignment", thread: 140 })], reads: [] });
+    bc.setComments(40, [comment(41, { parent: 40 })]);
     await signIn();
-    bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
+    await runDurableObjectAlarm(stub());
+    const before = await runInDurableObject(stub(), async (_o: AccountPoller, state) => [
+      await state.storage.get(`seat:${first!.id}`),
+      await state.storage.get(`seat:${second!.id}`),
+    ]);
+
+    bc.seatReadings.set(first!.id, { unreads: [note(4, { thread: 40, anchor: 42, at: "2026-12-10T10:01:00.000Z" })], reads: [] });
+    bc.seatReadings.set(second!.id, { unreads: [note(105, { type: "Assignment", thread: 150, at: "2026-12-10T10:01:01.000Z" })], reads: [] });
+    bc.setComments(40, [comment(41, { parent: 40 }), comment(42, { parent: 40, at: "2026-12-10T10:01:00.000Z" })]);
     bc.fail.add("/my/readings.json");
     await runDurableObjectAlarm(stub());
+
     const acct = await env.DB.prepare("SELECT status, status_detail FROM accounts").first<{ status: string; status_detail: string }>();
     expect(acct).toMatchObject({ status: "error" });
     expect(acct!.status_detail).toContain("HTTP 500");
+    expect(await runInDurableObject(stub(), async (_o: AccountPoller, state) => [
+      await state.storage.get(`seat:${first!.id}`),
+      await state.storage.get(`seat:${second!.id}`),
+    ])).toEqual(before);
+
     bc.fail.clear();
     await runDurableObjectAlarm(stub());
-    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(4);
   });
 
   it("disconnecting forgets the grant and keeps the items", async () => {
@@ -558,7 +599,7 @@ describe("Basecamp sign-in and the poller", () => {
       identityId: String(IDENTITY.id),
       identityName: "Owner Example",
       identityEmail: "owner@example.com",
-      seats: [{ accountId: seat.id, name: seat.name, href: seat.href, appHref: seat.app_href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
+      seats: [{ accountId: seat.id, name: seat.name, href: seat.href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
     }, "staged-attempt");
 
     const listed = (await (await call("/api/accounts")).json()) as { accounts: Array<Record<string, any>> };
@@ -580,7 +621,7 @@ describe("Basecamp sign-in and the poller", () => {
       identityId: String(IDENTITY.id),
       identityName: "Owner Example",
       identityEmail: "owner@example.com",
-      seats: [{ accountId: seat.id, name: "Newest account", href: seat.href, appHref: seat.app_href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
+      seats: [{ accountId: seat.id, name: "Newest account", href: seat.href, personId: OWNER.id, personSgid: OWNER.attachable_sgid }],
     };
     await stub().stageSignIn({ ...input, seats: [{ ...input.seats[0]!, name: "Older account" }] }, "older-attempt");
     await stub().stageSignIn(input, "newer-attempt");
@@ -736,6 +777,23 @@ describe("in-app setup", () => {
     expect(await res.text()).toContain("Accounts page");
   });
 
+  it("treats an unsealed client secret as not configured", async () => {
+    await env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('owner', 'owner@example.com', '2026-12-10T00:00:00.000Z')").run();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (user_id, key, value, sealed, updated_at) VALUES ('owner', 'basecamp.client_id', ?, 0, '2026-12-10T00:00:00.000Z')").bind(CLIENT_ID),
+      env.DB.prepare("INSERT INTO settings (user_id, key, value, sealed, updated_at) VALUES ('owner', 'basecamp.client_secret', ?, 0, '2026-12-10T00:00:00.000Z')").bind(CLIENT_SECRET),
+    ]);
+    const settings = (await (await call("/api/settings")).json()) as { basecamp: { configured: boolean } };
+    expect(settings.basecamp.configured).toBe(false);
+    const start = await call("/oauth/basecamp/start");
+    expect(start.status).toBe(409);
+    expect(await start.text()).toContain("not set up yet");
+    const replace = await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: CLIENT_ID, client_secret: "replacement-secret-123456789" }) });
+    expect(replace.status).toBe(400);
+    expect(((await replace.json()) as { error: string }).error).toContain("not sealed");
+    expect(bc.tokenCalls).toEqual([]);
+  });
+
   it("stores the client secret sealed and never returns it", async () => {
     await setUp();
     const settings = (await (await call("/api/settings")).json()) as Record<string, any>;
@@ -750,6 +808,8 @@ describe("in-app setup", () => {
     expect(secret.sealed).toBe(1);
     expect(secret.value).toMatch(/^v1\./);
     expect(JSON.stringify(rows.results)).not.toContain(CLIENT_SECRET);
+    expect(await decryptStored(secret.value)).toBe(CLIENT_SECRET);
+    await expect(decryptStored(tamper(secret.value))).rejects.toThrow();
   });
 
   it("refuses to replace a saved Basecamp app", async () => {

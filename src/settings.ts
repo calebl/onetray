@@ -25,8 +25,8 @@ export async function basecampApp(env: Env): Promise<OAuthApp | null> {
   const rows = await get(env.DB, ["basecamp.client_id", "basecamp.client_secret"]);
   const id = rows.get("basecamp.client_id");
   const secret = rows.get("basecamp.client_secret");
-  if (!id || !secret) return null;
-  return { clientId: id.value, clientSecret: secret.sealed ? await unseal(env.TOKEN_KEY, secret.value) : secret.value };
+  if (!id || !secret || secret.sealed !== 1) return null;
+  return { clientId: id.value, clientSecret: await unseal(env.TOKEN_KEY, secret.value) };
 }
 
 export async function saveBasecampApp(env: Env, ownerEmail: string, clientId: string, clientSecret: string): Promise<void> {
@@ -34,7 +34,11 @@ export async function saveBasecampApp(env: Env, ownerEmail: string, clientId: st
   const secret = clientSecret.trim();
   if (!/^[A-Za-z0-9_-]{8,200}$/.test(id)) throw new SettingsError("the client ID looks wrong: paste it from launchpad.37signals.com");
   if (!/^[A-Za-z0-9_-]{8,200}$/.test(secret)) throw new SettingsError("the client secret looks wrong: paste it from launchpad.37signals.com");
-  if (await basecampApp(env)) throw new SettingsError("the Basecamp app is already saved");
+  const existing = await get(env.DB, ["basecamp.client_id", "basecamp.client_secret"]);
+  if (existing.size) {
+    if (existing.get("basecamp.client_secret")?.sealed !== 1) throw new SettingsError("the saved Basecamp client secret is not sealed; remove the Basecamp app settings and save it again");
+    throw new SettingsError("the Basecamp app is already saved");
+  }
   const sealed = await seal(env.TOKEN_KEY, secret);
   const now = nowIso();
   await ensureOwner(env.DB, ownerEmail);
@@ -69,8 +73,9 @@ export async function saveAgentEmails(env: Env, ownerEmail: string, emails: stri
 export async function publicSettings(env: Env): Promise<{ basecamp: { configured: boolean; client_id: string | null; updated_at: string | null }; agent_emails: string[] }> {
   const rows = await get(env.DB, ["basecamp.client_id", "basecamp.client_secret", "agent_emails"]);
   const id = rows.get("basecamp.client_id");
+  const secret = rows.get("basecamp.client_secret");
   return {
-    basecamp: { configured: !!id && rows.has("basecamp.client_secret"), client_id: id?.value ?? null, updated_at: id?.updated_at ?? null },
+    basecamp: { configured: !!id && secret?.sealed === 1, client_id: id?.value ?? null, updated_at: id?.updated_at ?? null },
     agent_emails: csv(rows.get("agent_emails")?.value),
   };
 }

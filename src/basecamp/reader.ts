@@ -17,7 +17,6 @@ export interface Seat {
   accountId: number;
   name: string;
   href: string;
-  appHref: string;
   personId: number;
   personSgid?: string | null;
 }

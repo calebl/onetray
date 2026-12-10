@@ -3,7 +3,6 @@
   "name": "onetray",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "onetray.app", "custom_domain": true }],

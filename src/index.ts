@@ -112,7 +112,7 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
     const seats: Seat[] = [];
     for (const a of bc3) {
       const me = await api.profile(a.href);
-      seats.push({ accountId: a.id, name: a.name, href: a.href, appHref: a.app_href, personId: me.id, personSgid: me.attachable_sgid ?? null });
+      seats.push({ accountId: a.id, name: a.name, href: a.href, personId: me.id, personSgid: me.attachable_sgid ?? null });
     }
     const identityId = String(auth.identity.id);
     const id = accountId("basecamp", identityId);

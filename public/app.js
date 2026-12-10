@@ -113,14 +113,14 @@ function rowFor(it, i) {
     it.author_role === "agent" ? el("span", { class: "tag agent" }, "your agent") : null,
     it.author_role === "client" ? el("span", { class: "tag client" }, "client") : null,
     " · ", it.container_name || it.account_label);
-  const head = el("div", { class: "row-head", onclick: () => { select(i); toggle(it.id); } },
+  const head = el("button", { type: "button", class: "row-head", "aria-expanded": String(expanded), onclick: () => { select(i); toggle(it.id); } },
     el("span", { class: "mark", title: `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}` }, SOURCE_MARK[it.source] || "?"),
     who,
     el("time", { class: "when", datetime: it.created_at, title: formatDate(it.created_at) }, when(it.created_at)),
-    el("div", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null,
+    el("span", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null,
       it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
-    state.view === "processed" ? el("div", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? formatDate(it.processed_at) : ""}`) : null,
-    state.view === "deferred" && it.defer_until ? el("div", { class: "outcome" }, `Until ${formatDate(it.defer_until)}`) : null,
+    state.view === "processed" ? el("span", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? formatDate(it.processed_at) : ""}`) : null,
+    state.view === "deferred" && it.defer_until ? el("span", { class: "outcome" }, `Until ${formatDate(it.defer_until)}`) : null,
   );
   const li = el("li", { class: `row${i === state.sel ? " sel" : ""}`, "data-id": String(it.id) }, head);
   if (expanded) li.append(bodyFor(it));
@@ -281,6 +281,7 @@ async function load(more = false) {
   if (state.view === "accounts") return loadAccounts(generation);
   state.loading = true;
   render();
+  let loaded = false;
   const q = new URLSearchParams({ view: state.view, offset: String(more ? state.offset : 0), limit: "100" });
   if ($("#source").value) q.set("source", $("#source").value);
   try {
@@ -292,6 +293,7 @@ async function load(more = false) {
     state.offset = data.offset + data.items.length;
     state.hasMore = data.has_more;
     state.counts = data.counts;
+    loaded = true;
     const at = state.items.findIndex((x) => x.id === keep);
     state.sel = at >= 0 ? at : Math.min(state.sel, Math.max(state.items.length - 1, 0));
     banner(null);
@@ -303,7 +305,7 @@ async function load(more = false) {
       render();
     }
   }
-  if (generation === state.loadGeneration) checkAccounts(generation);
+  if (loaded && generation === state.loadGeneration) checkAccounts(generation);
 }
 
 async function checkAccounts(generation) {
@@ -318,8 +320,8 @@ async function checkAccounts(generation) {
     } else if (state.view !== "accounts" && bad.some((a) => a.status === "reauth")) {
       banner(null, [document.createTextNode("An account needs you to sign in again. "), el("a", { href: "/accounts", "data-nav": true }, "Accounts")]);
     }
-  } catch {
-    /* the list's own error already shows */
+  } catch (error) {
+    if (generation === state.loadGeneration) banner(`Account status could not be checked: ${error.message}`);
   }
 }
 
