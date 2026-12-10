@@ -11,6 +11,7 @@ const state = {
   items: [],
   counts: { open: 0, deferred: 0, processed: 0 },
   hasMore: false,
+  offset: 0,
   sel: 0,
   open: new Set(), // expanded rows
   opened: new Set(), // rows routed back to their source this session: offer Done
@@ -280,13 +281,15 @@ async function load(more = false) {
   if (state.view === "accounts") return loadAccounts(generation);
   state.loading = true;
   render();
-  const q = new URLSearchParams({ view: state.view, offset: String(more ? state.items.length : 0), limit: "100" });
+  const q = new URLSearchParams({ view: state.view, offset: String(more ? state.offset : 0), limit: "100" });
   if ($("#source").value) q.set("source", $("#source").value);
   try {
     const data = await api(`items?${q}`);
     if (generation !== state.loadGeneration) return;
     const keep = state.items[state.sel]?.id;
-    state.items = more ? [...state.items, ...data.items] : data.items;
+    const seen = new Set(state.items.map((item) => item.id));
+    state.items = more ? [...state.items, ...data.items.filter((item) => !seen.has(item.id))] : data.items;
+    state.offset = data.offset + data.items.length;
     state.hasMore = data.has_more;
     state.counts = data.counts;
     const at = state.items.findIndex((x) => x.id === keep);
@@ -474,6 +477,7 @@ function route() {
   state.view = ROUTES[location.pathname] || "open";
   state.items = [];
   state.hasMore = false;
+  state.offset = 0;
   state.open.clear();
   state.menu = null;
   state.sel = 0;

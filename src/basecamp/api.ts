@@ -26,6 +26,15 @@ export class BudgetSpent extends Error {
 
 export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
+export function retryAfterSeconds(value: string | null, now = Date.now()): number | null {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds;
+  const at = Date.parse(value);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.ceil((at - now) / 1000));
+}
+
 export interface ThreadPage<T> {
   entries: T[];
   truncated: boolean;
@@ -66,8 +75,7 @@ export class BasecampApi {
     });
     const where = `${method} ${new URL(url).pathname}`;
     if (!res.ok) {
-      const ra = res.headers.get("retry-after");
-      throw new BasecampError(`${where}: HTTP ${res.status}`, res.status, ra ? Number(ra) || null : null);
+      throw new BasecampError(`${where}: HTTP ${res.status}`, res.status, retryAfterSeconds(res.headers.get("retry-after")));
     }
     if (res.status === 204) return { data: null, next: null };
     const text = await res.text();

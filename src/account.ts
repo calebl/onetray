@@ -285,13 +285,15 @@ export class AccountPoller extends DurableObject<Env> {
       const api = new BasecampApi(grant.access, this.env.USER_AGENT, READ_BUDGET);
       const agents = await this.verifyIdentity(meta, api, false, revision);
       if (!agents) return null;
+      for (const seat of meta.seats) {
+        if (!(await this.verifySeat(meta, api, seat, revision))) return null;
+      }
       const notes: string[] = [];
       let pending = 0;
       const start = meta.seats.length ? (meta.nextSeatIndex ?? 0) % meta.seats.length : 0;
       for (let n = 0; n < meta.seats.length; n++) {
         const index = (start + n) % meta.seats.length;
         const seat = meta.seats[index]!;
-        if (!(await this.verifySeat(meta, api, seat, revision))) return null;
         meta.nextSeatIndex = (index + 1) % meta.seats.length;
         const key = `seat:${seat.accountId}`;
         const state = (await this.ctx.storage.get<SeatState>(key)) ?? {};
@@ -441,7 +443,7 @@ export class AccountPoller extends DurableObject<Env> {
             else out.present++;
             continue;
           }
-          if (api.remaining() < 2) {
+          if (api.remaining() < 4) {
             out.left += projects.length - projectIndex + meta.seats.length - seatIndex - 1;
             break seats;
           }
@@ -459,6 +461,10 @@ export class AccountPoller extends DurableObject<Env> {
             }
             await this.ctx.storage.put("meta", meta);
           } catch (e) {
+            if (e instanceof BudgetSpent || (e instanceof BasecampError && e.status === 0)) {
+              out.left += projects.length - projectIndex + meta.seats.length - seatIndex - 1;
+              break seats;
+            }
             if (e instanceof BasecampError && (e.status === 403 || e.status === 404)) {
               if (!(await this.active(revision))) return out;
               meta.webhooks[key] = null;

@@ -1,7 +1,7 @@
 /** Basecamp's OAuth 2 web-server flow at Launchpad: the owner signs in with their own account. */
 import type { Env } from "../env";
 import type { OAuthApp } from "../settings";
-import { BasecampError, LAUNCHPAD, type Fetch } from "./api";
+import { BasecampError, LAUNCHPAD, retryAfterSeconds, type Fetch } from "./api";
 import type { BcToken } from "./types";
 
 export class RefreshRejected extends Error {}
@@ -32,11 +32,10 @@ async function tokenCall(env: Env, app: OAuthApp, params: Record<string, string>
     if (params.grant_type === "refresh_token" && (res.status === 400 || res.status === 401) && detail.includes("invalid_grant")) {
       throw new RefreshRejected(`POST /authorization/token (refresh_token): HTTP ${res.status} invalid_grant`);
     }
-    const retryAfter = res.headers.get("retry-after");
     throw new BasecampError(
       `POST /authorization/token (${params.grant_type}): HTTP ${res.status}`,
       res.status,
-      retryAfter ? Number(retryAfter) || null : null,
+      retryAfterSeconds(res.headers.get("retry-after")),
     );
   }
   const tok = (await res.json()) as BcToken;

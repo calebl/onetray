@@ -199,6 +199,17 @@ describe("verbs", () => {
     expect(events.filter((event) => event === "done" || event === "dismissed")).toHaveLength(1);
   });
 
+  it("a losing concurrent mute does not skip matching items", async () => {
+    const a = await idOf("a");
+    const b = await idOf("b");
+    const [muted, done] = await Promise.allSettled([mute(env.DB, a, "thread"), markDone(env.DB, a)]);
+    expect(muted.status).toBe("rejected");
+    expect(done.status).toBe("fulfilled");
+    expect(await ids("open")).toEqual(["b"]);
+    expect((await itemLedger(env.DB, b)).map((line) => line.event)).toEqual(["received"]);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM rules WHERE active = 1").first())!.n).toBe(0);
+  });
+
   it("the source filter returns only that source", async () => {
     await upsertAccount(env.DB, { id: GH_ACCT, source: "github", identityId: "owner", identityName: "Owner", identityEmail: "owner@example.com", label: "calebl", hookPath: "gh" });
     await insertItems(env.DB, GH_ACCT, "github", [item("github:1", { accountLabel: "calebl" })]);

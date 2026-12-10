@@ -322,6 +322,26 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("reauth");
   });
 
+  it("checks every seat identity before reading any seat", async () => {
+    seats(2);
+    await signIn();
+    const first = bc.accounts[0]!;
+    const second = bc.accounts[1]!;
+    bc.seatReadings.set(first.id, { unreads: [note(8, { type: "Assignment", thread: 80 })], reads: [] });
+    bc.profiles.set(second.id, { ...OWNER, id: 7777, name: "Someone Else" });
+    bc.calls = [];
+
+    await runDurableObjectAlarm(stub());
+
+    expect(bc.calls.filter((entry) => entry.includes("/my/profile.json"))).toHaveLength(2);
+    expect(bc.calls.some((entry) => entry.includes("/my/readings.json"))).toBe(false);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0);
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("reauth");
+    await runInDurableObject(stub(), async (_o: AccountPoller, state) => {
+      expect(await state.storage.get(`seat:${first.id}`)).toBeUndefined();
+    });
+  });
+
   it("stops reading, and asks for sign-in again, when a Basecamp seat changes person", async () => {
     await signIn();
     await runDurableObjectAlarm(stub());
@@ -394,14 +414,14 @@ describe("Basecamp sign-in and the poller", () => {
       if (req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
       return realFetch(input, init);
     };
-    bc.tokenError = { status: 429, body: "slow down", retryAfter: "120" };
     const before = Date.now();
+    bc.tokenError = { status: 429, body: "slow down", retryAfter: new Date(before + 120_000).toUTCString() };
 
     await runDurableObjectAlarm(stub());
 
     const status = await stub().status();
     expect((await env.DB.prepare("SELECT status_detail FROM accounts").first())!.status_detail).toContain("429");
-    expect(Date.parse(status.nextReadAt!)).toBeGreaterThanOrEqual(before + 120_000);
+    expect(Date.parse(status.nextReadAt!)).toBeGreaterThanOrEqual(before + 119_000);
   });
 
   it("halts only when Basecamp rejects the refresh grant", async () => {
@@ -749,6 +769,20 @@ describe("webhooks and the cron", () => {
     expect(left).toBe(0);
     expect(bc.hooks.size).toBe(20);
     expect([...bc.hooks.values()].every((hooks) => hooks.length === 1)).toBe(true);
+  });
+
+  it("returns bounded progress when a webhook list exceeds its page cap", async () => {
+    await signIn();
+    bc.pageSize = 1;
+    bc.hooks.set(
+      `${bc.accounts[0]!.id}:${PROJECT}`,
+      Array.from({ length: 4 }, (_, i) => ({ id: 700 + i, payload_url: `https://example.com/hook-${i}` })),
+    );
+
+    const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ added: 0, present: 0, refused: 0, left: 1 });
   });
 
   it("returns a bounded no-progress result for a project-heavy grant", async () => {

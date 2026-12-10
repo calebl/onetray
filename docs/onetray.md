@@ -73,8 +73,9 @@ Every item carries:
 | `user_id` | the owner (`owner`) for every row today, so a second user later is a row and an Access policy, not a migration |
 
 The screen shows one list with Open, Deferred and Processed, a source filter, and Load more
-for older rows. The row shows the source mark, who, what, when and one line; expanding it shows
-the text, with notification excerpts visibly marked, where it came from, and the verbs.
+for older rows. Load more omits rows already on screen; if items change while paging, switching
+views refreshes from the first page. The row shows the source mark, who, what, when and one line;
+expanding it shows the text, with notification excerpts visibly marked, where it came from, and the verbs.
 
 ## Verbs and the ledger
 

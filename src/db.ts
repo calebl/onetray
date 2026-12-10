@@ -353,6 +353,7 @@ export async function mute(db: D1Database, id: number, scope: MuteScope, now = n
     scope === "thread" ? `thread "${it.title.slice(0, 80)}"` : scope === "sender" ? it.author_name ?? `person ${value}` : `project ${it.container_name ?? value}`;
   const eligible = "id = ? AND user_id = ? AND state IN ('open', 'deferred')";
   const ruleId = "(SELECT id FROM rules WHERE user_id = ? AND item_id = ? AND active = 1)";
+  const activeRule = "EXISTS (SELECT 1 FROM rules WHERE user_id = ? AND item_id = ? AND active = 1)";
   const others = `user_id = ? AND account_id = ? AND ${col} = ? AND state IN ('open', 'deferred') AND id <> ?`;
   const res = await db.batch([
     db
@@ -365,11 +366,11 @@ export async function mute(db: D1Database, id: number, scope: MuteScope, now = n
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, reason, at) SELECT user_id, id, 'muted', ${ruleId}, ?, ? FROM items WHERE ${eligible}`)
       .bind(OWNER_ID, id, `muted ${label}`, now, id, OWNER_ID),
     db
-      .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, reason, at) SELECT user_id, id, 'skipped', ${ruleId}, ?, ? FROM items WHERE ${others}`)
-      .bind(OWNER_ID, id, `muted ${label}`, now, OWNER_ID, it.account_id, value, id),
+      .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, reason, at) SELECT user_id, id, 'skipped', ${ruleId}, ?, ? FROM items WHERE ${others} AND ${activeRule}`)
+      .bind(OWNER_ID, id, `muted ${label}`, now, OWNER_ID, it.account_id, value, id, OWNER_ID, id),
     db
-      .prepare(`UPDATE items SET state = 'processed', outcome = 'skipped', defer_until = NULL, processed_at = ? WHERE ${others}`)
-      .bind(now, OWNER_ID, it.account_id, value, id),
+      .prepare(`UPDATE items SET state = 'processed', outcome = 'skipped', defer_until = NULL, processed_at = ? WHERE ${others} AND ${activeRule}`)
+      .bind(now, OWNER_ID, it.account_id, value, id, OWNER_ID, id),
     db
       .prepare(`UPDATE items SET state = 'processed', outcome = 'muted', defer_until = NULL, processed_at = ? WHERE ${eligible}`)
       .bind(now, id, OWNER_ID),

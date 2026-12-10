@@ -184,7 +184,7 @@ export class FakeBasecamp {
         this.hooks.set(key, [...list, hook]);
         return Response.json(hook, { status: 201 });
       }
-      return Response.json(list);
+      return this.page(url, list);
     }
     return new Response("not found", { status: 404 });
   };

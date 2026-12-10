@@ -5,7 +5,7 @@
  * keeping the cursor.
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import { BasecampApi } from "../src/basecamp/api";
+import { BasecampApi, retryAfterSeconds } from "../src/basecamp/api";
 import { parseReading, readSeat, type Seat, type SeatState } from "../src/basecamp/reader";
 import type { BcReading } from "../src/basecamp/types";
 import { htmlToText } from "../src/util";
@@ -252,6 +252,12 @@ describe("chats and Pings", () => {
 });
 
 describe("limits and edges", () => {
+  it("parses both standard Retry-After forms", () => {
+    expect(retryAfterSeconds("120", 0)).toBe(120);
+    expect(retryAfterSeconds("Thu, 01 Jan 1970 00:02:00 GMT", 0)).toBe(120);
+    expect(retryAfterSeconds("later", 0)).toBeNull();
+  });
+
   it("Basecamp's own notifications are ignored", async () => {
     bc.unreads = [note(1, { type: "BoostReport" }), note(2, { type: "Bulletin" }), note(3, { type: "Onboarding" })];
     const r = await read();
