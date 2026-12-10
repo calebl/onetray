@@ -29,7 +29,6 @@ import {
   restoreAccount,
   takeOAuthState,
   undo,
-  upsertAccount,
   VerbError,
   type MuteScope,
   type View,
@@ -124,31 +123,17 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
     let accountSaved = false;
     try {
       await stub.stageSignIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats }, attempt);
-      await upsertAccount(env.DB, {
-        id,
-        source: "basecamp",
-        identityId,
-        identityName,
-        identityEmail: email,
+      accountSaved = true;
+      await stub.commitSignIn(attempt, {
         label: seats.map((s) => s.name).join(", "),
         hookPath: randomToken(),
       });
-      accountSaved = true;
-      await stub.commitSignIn(attempt);
     } catch (e) {
       let ownsAttempt = false;
       try {
         ownsAttempt = await stub.cancelSignIn(attempt);
       } catch {}
-      if (!ownsAttempt) {
-        if (accountSaved) {
-          try {
-            const status = await stub.status();
-            if (!status.connected && !status.pendingSignIn) await markDisconnected(env.DB, id);
-          } catch {}
-        }
-        throw e;
-      }
+      if (!ownsAttempt) throw e;
       if (accountSaved) {
         if (existing) await restoreAccount(env.DB, existing);
         else await deleteAccount(env.DB, id);

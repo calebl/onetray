@@ -15,6 +15,8 @@ per new comment or chat line they point at. GitHub, Gmail and Slack follow the s
 - [docs/deploy.md](docs/deploy.md): Cloudflare resources, secrets, the Basecamp OAuth app, local
   development.
 
+Local development requires Node.js 22.12.0 or newer.
+
 ```sh
 npm install
 npm run check   # typecheck + tests in workerd

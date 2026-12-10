@@ -13,7 +13,7 @@ import { RefreshRejected, refreshToken } from "./basecamp/oauth";
 import { readSeat, type Seat, type SeatState } from "./basecamp/reader";
 import type { BcProject, BcToken } from "./basecamp/types";
 import { seal, unseal } from "./crypto";
-import { insertItems, setAccountStatus } from "./db";
+import { insertItems, setAccountStatus, upsertAccount } from "./db";
 import type { Env } from "./env";
 import { agentEmails, basecampApp } from "./settings";
 
@@ -54,6 +54,11 @@ export interface ConnectInput {
   identityName: string | null;
   identityEmail: string | null;
   seats: Seat[];
+}
+
+export interface AccountWrite {
+  label: string;
+  hookPath: string;
 }
 
 interface PendingSignIn {
@@ -150,20 +155,31 @@ export class AccountPoller extends DurableObject<Env> {
     });
   }
 
-  async commitSignIn(attempt: string): Promise<void> {
+  async commitSignIn(attempt: string, account: AccountWrite): Promise<void> {
     if (this.pendingAttempt === undefined || this.pendingAttempt === attempt) ++this.connectionRevision;
     return this.serialize(async () => {
+      const pending = await this.ctx.storage.get<PendingSignIn>("pending-signin");
+      if (!pending || pending.attempt !== attempt) throw new Error("this sign-in attempt was superseded");
+      await upsertAccount(this.env.DB, {
+        id: pending.accountId,
+        source: "basecamp",
+        identityId: pending.identityId,
+        identityName: pending.identityName,
+        identityEmail: pending.identityEmail,
+        label: account.label,
+        hookPath: account.hookPath,
+      });
       await this.ctx.storage.transaction(async (storage) => {
-        const pending = await storage.get<PendingSignIn>("pending-signin");
-        if (!pending || pending.attempt !== attempt) throw new Error("this sign-in attempt was superseded");
+        const current = await storage.get<PendingSignIn>("pending-signin");
+        if (!current || current.attempt !== attempt) throw new Error("this sign-in attempt was superseded");
         const old = await storage.get<Meta>("meta");
         const meta: Meta = {
-          accountId: pending.accountId,
-          identityId: pending.identityId,
-          identityName: pending.identityName,
-          identityEmail: pending.identityEmail,
-          seats: pending.seats,
-          checkedAt: pending.checkedAt,
+          accountId: current.accountId,
+          identityId: current.identityId,
+          identityName: current.identityName,
+          identityEmail: current.identityEmail,
+          seats: current.seats,
+          checkedAt: current.checkedAt,
           lastReadAt: old?.lastReadAt ?? null,
           halted: null,
           lastCause: null,
@@ -171,10 +187,10 @@ export class AccountPoller extends DurableObject<Env> {
           webhooks: old?.webhooks ?? {},
           nextSeatIndex: old?.nextSeatIndex ?? 0,
         };
-        await storage.put("grant", pending.grant);
+        await storage.put("grant", current.grant);
         await storage.put("meta", meta);
         await storage.delete("pending-signin");
-        await storage.setAlarm(pending.alarm);
+        await storage.setAlarm(current.alarm);
       });
       this.pendingAttempt = null;
     });

@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "description": "One person's single tray for every notification from every account they add.",
   "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "wrangler dev --local-upstream localhost:8787",
     "deploy": "wrangler deploy",

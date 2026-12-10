@@ -268,45 +268,7 @@ describe("Basecamp sign-in and the poller", () => {
     expect(await forged.text()).toContain("Sign-in expired");
   });
 
-  it("a D1 failure after staging a replacement leaves the real poller and account intact", async () => {
-    await signIn();
-    await runDurableObjectAlarm(stub());
-    const beforeAccount = await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first();
-    const beforeGrant = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get<string>("grant"));
-    const beforeMeta = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("meta"));
-
-    const start = await call("/oauth/basecamp/start");
-    const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
-    bc.accounts = [{ ...bc.accounts[0]!, name: "Replacement account" }];
-    const failingDb = new Proxy(env.DB, {
-      get(target, property) {
-        if (property === "prepare") {
-          return (sql: string) => sql.includes("INSERT INTO accounts")
-            ? { bind: () => ({ run: async () => { throw new Error("D1 unavailable"); } }) }
-            : target.prepare(sql);
-        }
-        const value = Reflect.get(target, property);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    const failingEnv = new Proxy(env, {
-      get(target, property) {
-        if (property === "DB") return failingDb;
-        return Reflect.get(target, property);
-      },
-    });
-    const request = new Request(`${ORIGIN}/oauth/basecamp/callback?code=replacement&state=${oauthState}`, {
-      headers: { "cf-access-jwt-assertion": await jwt({}) },
-    });
-    const back = await worker.fetch(request, failingEnv);
-    expect(back.status).toBe(502);
-    expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
-    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("grant"))).toBe(beforeGrant);
-    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("meta"))).toEqual(beforeMeta);
-    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("pending-signin"))).toBeUndefined();
-  });
-
-  it("a failed poller commit restores the existing D1 account", async () => {
+  it("a failed attempt-owned commit restores the existing D1 account", async () => {
     await signIn();
     const beforeAccount = await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first();
     const start = await call("/oauth/basecamp/start");
@@ -314,7 +276,10 @@ describe("Basecamp sign-in and the poller", () => {
     bc.accounts = [{ ...bc.accounts[0]!, name: "Replacement account" }];
     const failedStub = {
       stageSignIn: vi.fn(async (_input: unknown, _attempt: string) => {}),
-      commitSignIn: vi.fn(async (_attempt: string) => { throw new Error("storage unavailable"); }),
+      commitSignIn: vi.fn(async (_attempt: string, account: { label: string }) => {
+        await env.DB.prepare("UPDATE accounts SET label = ?, status = 'ok' WHERE id = ?").bind(account.label, ACCOUNT_ID).run();
+        throw new Error("storage unavailable");
+      }),
       cancelSignIn: vi.fn(async (_attempt: string) => true),
     };
     const failingEnv = new Proxy(env, {
@@ -329,7 +294,7 @@ describe("Basecamp sign-in and the poller", () => {
     const back = await worker.fetch(request, failingEnv);
     expect(back.status).toBe(502);
     const attempt = failedStub.stageSignIn.mock.calls[0]![1];
-    expect(failedStub.commitSignIn).toHaveBeenCalledWith(attempt);
+    expect(failedStub.commitSignIn).toHaveBeenCalledWith(attempt, expect.objectContaining({ label: "Replacement account" }));
     expect(failedStub.cancelSignIn).toHaveBeenCalledWith(attempt);
     expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
   });
@@ -343,7 +308,6 @@ describe("Basecamp sign-in and the poller", () => {
       stageSignIn: vi.fn(async () => { await env.DB.prepare("UPDATE accounts SET status = 'disconnected' WHERE id = ?").bind(ACCOUNT_ID).run(); }),
       commitSignIn: vi.fn(async () => { throw new Error("this sign-in attempt was superseded"); }),
       cancelSignIn: vi.fn(async () => false),
-      status: vi.fn(async () => ({ connected: false, pendingSignIn: false })),
     };
     const disconnectedEnv = new Proxy(env, {
       get(target, property) {
@@ -359,8 +323,9 @@ describe("Basecamp sign-in and the poller", () => {
     expect(await env.DB.prepare("SELECT status FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "disconnected" });
   });
 
-  it("a superseded callback may leave its D1 label without rolling back the winning poller", async () => {
+  it("a superseded callback cannot replace the winning D1 metadata", async () => {
     await signIn();
+    await env.DB.prepare("UPDATE accounts SET label = 'Winning callback' WHERE id = ?").bind(ACCOUNT_ID).run();
     const start = await call("/oauth/basecamp/start");
     const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
     bc.accounts = [{ ...bc.accounts[0]!, name: "Losing callback label" }];
@@ -368,8 +333,6 @@ describe("Basecamp sign-in and the poller", () => {
       stageSignIn: vi.fn(async () => {}),
       commitSignIn: vi.fn(async () => { throw new Error("this sign-in attempt was superseded"); }),
       cancelSignIn: vi.fn(async () => false),
-      status: vi.fn(async () => ({ connected: true, pendingSignIn: true })),
-      disconnect: vi.fn(async () => {}),
     };
     const supersededEnv = new Proxy(env, {
       get(target, property) {
@@ -382,8 +345,7 @@ describe("Basecamp sign-in and the poller", () => {
     });
 
     expect((await worker.fetch(request, supersededEnv)).status).toBe(502);
-    expect(supersededStub.disconnect).not.toHaveBeenCalled();
-    expect(await env.DB.prepare("SELECT status, label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "ok", label: "Losing callback label" });
+    expect(await env.DB.prepare("SELECT status, label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "ok", label: "Winning callback" });
   });
 
   it("stops reading when the Launchpad identity email changes", async () => {
@@ -607,7 +569,7 @@ describe("Basecamp sign-in and the poller", () => {
     await worker.scheduled(createScheduledController(), env);
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
 
-    await stub().commitSignIn("staged-attempt");
+    await stub().commitSignIn("staged-attempt", { label: seat.name, hookPath: "staged-hook" });
     expect(await stub().status()).toMatchObject({ connected: true, pendingSignIn: false });
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
   });
@@ -626,11 +588,13 @@ describe("Basecamp sign-in and the poller", () => {
     await stub().stageSignIn({ ...input, seats: [{ ...input.seats[0]!, name: "Older account" }] }, "older-attempt");
     await stub().stageSignIn(input, "newer-attempt");
 
-    await expect(stub().commitSignIn("older-attempt")).rejects.toThrow(/superseded/);
+    await expect(stub().commitSignIn("older-attempt", { label: "Older account", hookPath: "older-hook" })).rejects.toThrow(/superseded/);
     expect(await stub().cancelSignIn("older-attempt")).toBe(false);
-    await stub().commitSignIn("newer-attempt");
+    expect((await env.DB.prepare("SELECT label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first())!.label).toBe("Honcho Design");
+    await stub().commitSignIn("newer-attempt", { label: "Newest account", hookPath: "newer-hook" });
 
     expect(await stub().status()).toMatchObject({ connected: true, pendingSignIn: false, seats: ["Newest account"] });
+    expect((await env.DB.prepare("SELECT label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first())!.label).toBe("Newest account");
   });
 
   it("the Accounts list reconciles a connected row whose poller grant is gone", async () => {
