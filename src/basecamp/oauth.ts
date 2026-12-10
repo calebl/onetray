@@ -4,6 +4,8 @@ import type { OAuthApp } from "../settings";
 import { BasecampError, LAUNCHPAD, type Fetch } from "./api";
 import type { BcToken } from "./types";
 
+export class RefreshRejected extends Error {}
+
 export function redirectUri(env: Env): string {
   return `${env.PUBLIC_URL.replace(/\/+$/, "")}/oauth/basecamp/callback`;
 }
@@ -25,7 +27,13 @@ async function tokenCall(env: Env, app: OAuthApp, params: Record<string, string>
     headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": env.USER_AGENT },
     body,
   });
-  if (!res.ok) throw new BasecampError(`POST /authorization/token (${params.grant_type}): HTTP ${res.status}`, res.status);
+  if (!res.ok) {
+    const detail = await res.text();
+    if (params.grant_type === "refresh_token" && (res.status === 400 || res.status === 401) && detail.includes("invalid_grant")) {
+      throw new RefreshRejected(`POST /authorization/token (refresh_token): HTTP ${res.status} invalid_grant`);
+    }
+    throw new BasecampError(`POST /authorization/token (${params.grant_type}): HTTP ${res.status}`, res.status);
+  }
   const tok = (await res.json()) as BcToken;
   if (!tok.access_token) throw new BasecampError("POST /authorization/token: no access_token in the answer", res.status);
   return tok;

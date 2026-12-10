@@ -19,10 +19,21 @@ The owner never sets these:
 | --- | --- |
 | `OWNER_EMAIL` | the one email the Worker accepts from Access (must match the Access policy) |
 | `ACCESS_AUD` | the `onetray` Access application's audience tag |
-| `TOKEN_KEY` | base64 of 32 random bytes; seals every stored token and the OAuth app secrets entered in the app. Losing it means signing in again and re-entering the app on the Accounts page. |
+| `TOKEN_KEY` | base64 of 32 random bytes; seals every stored token and the OAuth app secrets entered in the app. |
 
 Unset, the Worker fails closed: without `OWNER_EMAIL` or `ACCESS_AUD` every signed-in path
 answers 403.
+
+If `TOKEN_KEY` is lost, set a new key, then remove the Basecamp app rows that the new key cannot
+open before using the Accounts page again:
+
+```sh
+CLOUDFLARE_API_TOKEN="..." npx wrangler d1 execute onetray --remote \
+  --command "DELETE FROM settings WHERE user_id = 'owner' AND key IN ('basecamp.client_id', 'basecamp.client_secret')"
+```
+
+The owner can then re-enter the Basecamp app on Accounts and sign in again. Existing items and
+ledger history remain in D1.
 
 Platform OAuth apps and agent seats are **not** Worker secrets: the owner enters them on the
 Accounts page (see [onetray.md](onetray.md), "Setup without environment variables").
@@ -71,7 +82,8 @@ npm run check      # typecheck and tests (inside workerd; no network)
 
 The account is on Workers Free. One Basecamp sign-in is limited to 10 accounts so OAuth setup,
 an hourly identity-check poll, and each budget-bounded wake-webhook registration call fit under
-the 50-subrequest limit; the screen continues registration calls automatically when needed.
+the 50-subrequest limit; the screen continues only while calls make progress, and polling covers
+projects that remain without a wake webhook.
 Each poll budgets at most 40 Basecamp requests. Workers Paid is the lever for raising that
 account limit later. Free also allows 10 ms of CPU per invocation, which a large
 `/my/readings.json` could exceed; Workers Paid ($5 a month) lifts it to 30 seconds.

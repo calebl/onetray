@@ -187,7 +187,9 @@ describe("Basecamp sign-in and the poller", () => {
     const start = await call("/oauth/basecamp/start");
     const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
     const failedStub = {
-      signIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
+      stageSignIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
+      commitSignIn: vi.fn(async () => {}),
+      cancelSignIn: vi.fn(async () => {}),
       disconnect: vi.fn(async () => {}),
     };
     const failingEnv = new Proxy(env, {
@@ -214,7 +216,7 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await call(`/oauth/basecamp/callback?code=abc&state=forged`)).status).toBe(400);
   });
 
-  it("a failed replacement sign-in leaves the working connection intact", async () => {
+  it("a D1 failure after staging a replacement leaves the real poller and account intact", async () => {
     await signIn();
     await runDurableObjectAlarm(stub());
     const beforeAccount = await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first();
@@ -224,9 +226,44 @@ describe("Basecamp sign-in and the poller", () => {
     const start = await call("/oauth/basecamp/start");
     const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
     bc.accounts = [{ ...bc.accounts[0]!, name: "Replacement account" }];
+    const failingDb = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") {
+          return (sql: string) => sql.includes("INSERT INTO accounts")
+            ? { bind: () => ({ run: async () => { throw new Error("D1 unavailable"); } }) }
+            : target.prepare(sql);
+        }
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const failingEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "DB") return failingDb;
+        return Reflect.get(target, property);
+      },
+    });
+    const request = new Request(`${ORIGIN}/oauth/basecamp/callback?code=replacement&state=${oauthState}`, {
+      headers: { "cf-access-jwt-assertion": await jwt({}) },
+    });
+    const back = await worker.fetch(request, failingEnv);
+    expect(back.status).toBe(502);
+    expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
+    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("grant"))).toBe(beforeGrant);
+    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("meta"))).toEqual(beforeMeta);
+    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("pending-signin"))).toBeUndefined();
+  });
+
+  it("a failed poller commit restores the existing D1 account", async () => {
+    await signIn();
+    const beforeAccount = await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first();
+    const start = await call("/oauth/basecamp/start");
+    const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
+    bc.accounts = [{ ...bc.accounts[0]!, name: "Replacement account" }];
     const failedStub = {
-      signIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
-      disconnect: vi.fn(async () => {}),
+      stageSignIn: vi.fn(async () => {}),
+      commitSignIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
+      cancelSignIn: vi.fn(async () => {}),
     };
     const failingEnv = new Proxy(env, {
       get(target, property) {
@@ -239,10 +276,8 @@ describe("Basecamp sign-in and the poller", () => {
     });
     const back = await worker.fetch(request, failingEnv);
     expect(back.status).toBe(502);
-    expect(failedStub.disconnect).not.toHaveBeenCalled();
+    expect(failedStub.cancelSignIn).toHaveBeenCalledOnce();
     expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
-    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("grant"))).toBe(beforeGrant);
-    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("meta"))).toEqual(beforeMeta);
   });
 
   it("stops reading when the Launchpad identity email changes", async () => {
@@ -299,6 +334,42 @@ describe("Basecamp sign-in and the poller", () => {
     expect(authorizations).toContain("Bearer access-2");
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
+  });
+
+  it("retries a transient reactive refresh failure without halting", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const realFetch = bc.fetch;
+    bc.fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
+      return realFetch(input, init);
+    };
+    bc.tokenError = { status: 503, body: "unavailable" };
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT status, status_detail FROM accounts").first())!).toMatchObject({ status: "error" });
+    expect((await env.DB.prepare("SELECT status_detail FROM accounts").first())!.status_detail).toContain("token refresh failed");
+    expect((await stub().status()).nextReadAt).not.toBeNull();
+    bc.tokenError = null;
+    await runDurableObjectAlarm(stub());
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+  });
+
+  it("halts only when Basecamp rejects the refresh grant", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const realFetch = bc.fetch;
+    bc.fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
+      return realFetch(input, init);
+    };
+    bc.tokenError = { status: 400, body: JSON.stringify({ error: "invalid_grant" }) };
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT status, status_detail FROM accounts").first())!).toMatchObject({ status: "reauth" });
+    expect((await env.DB.prepare("SELECT status_detail FROM accounts").first())!.status_detail).toContain("refresh grant");
+    expect(await runDurableObjectAlarm(stub())).toBe(false);
   });
 
   it("accepts the seat limit, refuses one over, and polls every supported seat", async () => {
@@ -488,6 +559,24 @@ describe("webhooks and the cron", () => {
     expect(left).toBe(0);
     expect(bc.hooks.size).toBe(20);
     expect([...bc.hooks.values()].every((hooks) => hooks.length === 1)).toBe(true);
+  });
+
+  it("returns a bounded no-progress result for a project-heavy grant", async () => {
+    seats(10);
+    bc.projects = Array.from({ length: 10 }, (_, i) => ({ id: PROJECT + i, name: `Project ${i + 1}` }));
+    bc.pageSize = 1;
+    await signIn();
+    let result: Record<string, number> = { left: 1 };
+    let calls = 0;
+    do {
+      const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
+      expect(response.status).toBe(200);
+      result = (await response.json()) as Record<string, number>;
+      calls++;
+    } while (result.left > 0 && (result.added > 0 || result.newlyRefused > 0) && calls < 20);
+    expect(calls).toBeLessThan(20);
+    expect(result.left).toBeGreaterThan(0);
+    expect(result).toMatchObject({ added: 0, newlyRefused: 0 });
   });
 
   it("remembers refused projects and continues to later addable projects", async () => {

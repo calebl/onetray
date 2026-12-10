@@ -60,14 +60,23 @@ function banner(msg, html) {
 const fmtFull = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const fmtDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+function dateValue(iso) {
+  if (typeof iso !== "string" || !iso.trim()) return null;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+function formatDate(iso, formatter = fmtFull, fallback = "unknown time") {
+  const date = dateValue(iso);
+  return date ? formatter.format(date) : fallback;
+}
 function when(iso) {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
+  const d = dateValue(iso);
+  if (!d) return "";
   const mins = Math.round((Date.now() - d.getTime()) / 60000);
   if (mins >= 0 && mins < 1) return "now";
   if (mins >= 0 && mins < 60) return `${mins}m`;
   const sameDay = new Date().toDateString() === d.toDateString();
-  return sameDay ? fmtTime.format(d) : fmtDay.format(d);
+  return formatDate(iso, sameDay ? fmtTime : fmtDay, "");
 }
 function tomorrowNine() {
   const d = new Date();
@@ -104,11 +113,11 @@ function rowFor(it, i) {
   const head = el("div", { class: "row-head", onclick: () => { select(i); toggle(it.id); } },
     el("span", { class: "mark", title: `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}` }, SOURCE_MARK[it.source] || "?"),
     who,
-    el("time", { class: "when", datetime: it.created_at, title: fmtFull.format(new Date(it.created_at)) }, when(it.created_at)),
+    el("time", { class: "when", datetime: it.created_at, title: formatDate(it.created_at) }, when(it.created_at)),
     el("div", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null,
       it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
-    state.view === "processed" ? el("div", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? fmtFull.format(new Date(it.processed_at)) : ""}`) : null,
-    state.view === "deferred" && it.defer_until ? el("div", { class: "outcome" }, `Until ${fmtFull.format(new Date(it.defer_until))}`) : null,
+    state.view === "processed" ? el("div", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? formatDate(it.processed_at) : ""}`) : null,
+    state.view === "deferred" && it.defer_until ? el("div", { class: "outcome" }, `Until ${formatDate(it.defer_until)}`) : null,
   );
   const li = el("li", { class: `row${i === state.sel ? " sel" : ""}`, "data-id": String(it.id) }, head);
   if (expanded) li.append(bodyFor(it));
@@ -147,7 +156,7 @@ function bodyFor(it) {
   );
   const body = el("div", { class: "body" },
     el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
-    el("div", { class: "where" }, `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}${it.container_name ? ` · ${it.container_name}` : ""} · ${fmtFull.format(new Date(it.created_at))}`),
+    el("div", { class: "where" }, `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}${it.container_name ? ` · ${it.container_name}` : ""} · ${formatDate(it.created_at)}`),
     el("div", { class: "actions" }, acts),
     deferMenu,
     muteMenu,
@@ -165,7 +174,7 @@ async function loadLedger(ol, id) {
   try {
     const data = await api(`items/${id}`);
     ol.replaceChildren(...data.ledger.map((l) =>
-      el("li", {}, `${fmtFull.format(new Date(l.at))}: ${l.event}${l.via ? ` (${l.via})` : ""}${l.reason ? ` — ${l.reason}` : ""}${l.until ? ` until ${fmtFull.format(new Date(l.until))}` : ""}`),
+      el("li", {}, `${formatDate(l.at)}: ${l.event}${l.via ? ` (${l.via})` : ""}${l.reason ? ` — ${l.reason}` : ""}${l.until ? ` until ${formatDate(l.until)}` : ""}`),
     ));
   } catch (error) {
     ol.replaceChildren(el("li", {}, `History could not be loaded: ${error.message} `, el("button", { onclick: () => loadLedger(ol, id) }, "Retry")));
@@ -301,7 +310,7 @@ async function basecampSetup() {
     e.preventDefault();
     try {
       await api("settings/basecamp", { client_id: id.value, client_secret: secret.value });
-      loadAccounts();
+      if (state.view === "accounts") loadAccounts();
     } catch (err) {
       msg.textContent = err.message;
     }
@@ -333,7 +342,7 @@ function agentSeats(s) {
       e.preventDefault();
       try {
         await api("settings/agents", { emails: input.value });
-        loadAccounts();
+        if (state.view === "accounts") loadAccounts();
       } catch (err) {
         msg.textContent = err.message;
       }
@@ -369,8 +378,8 @@ async function loadAccounts(generation = ++state.loadGeneration) {
         el("h3", {}, `${SOURCE_NAME[a.source] || a.source}: ${a.label}`),
         el("div", {}, el("span", { class: `status ${a.status}` }, label), a.identity_email ? ` · signed in as ${a.identity_email}` : ""),
         el("div", { class: "meta" },
-          `Last good read: ${a.last_ok_at ? fmtFull.format(new Date(a.last_ok_at)) : "never"}`,
-          p.nextReadAt ? ` · next read ${fmtTime.format(new Date(p.nextReadAt))}` : "",
+          `Last good read: ${a.last_ok_at ? formatDate(a.last_ok_at) : "never"}`,
+          p.nextReadAt ? ` · next read ${formatDate(p.nextReadAt, fmtTime)}` : "",
           p.webhooks ? ` · ${p.webhooks} wake webhook(s)` : "",
           a.status_detail ? el("div", {}, a.status_detail) : null,
           (p.notes || []).length ? el("div", {}, p.notes.join("; ")) : null,
@@ -413,6 +422,10 @@ async function registerWebhooks(id) {
         banner(null);
         alert(`Webhooks: ${completed} project(s) checked, ${added} added; ${r.refused} project(s) can only be polled.`);
         if (state.view === "accounts") loadAccounts();
+        return;
+      }
+      if (r.added === 0 && r.newlyRefused === 0) {
+        banner(`${r.left} project(s) left without a wake webhook; polling covers them.`);
         return;
       }
     } catch (e) {

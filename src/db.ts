@@ -81,6 +81,23 @@ export async function upsertAccount(
     .run();
 }
 
+export async function restoreAccount(db: D1Database, account: AccountRow): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE accounts SET identity_name = ?, identity_email = ?, label = ?, status = ?, status_detail = ?, last_ok_at = ?,
+         last_error_at = ?, connected_at = ?, disconnected_at = ?, hook_path = ? WHERE id = ? AND user_id = ?`,
+    )
+    .bind(
+      account.identity_name, account.identity_email, account.label, account.status, account.status_detail, account.last_ok_at,
+      account.last_error_at, account.connected_at, account.disconnected_at, account.hook_path, account.id, account.user_id,
+    )
+    .run();
+}
+
+export async function deleteAccount(db: D1Database, id: string): Promise<void> {
+  await db.prepare("DELETE FROM accounts WHERE id = ? AND user_id = ?").bind(id, OWNER_ID).run();
+}
+
 export async function getAccount(db: D1Database, id: string): Promise<AccountRow | null> {
   return db.prepare("SELECT * FROM accounts WHERE id = ? AND user_id = ?").bind(id, OWNER_ID).first<AccountRow>();
 }

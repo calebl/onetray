@@ -13,6 +13,7 @@ import {
   accountId,
   counts,
   defer,
+  deleteAccount,
   drop,
   ensureOwner,
   getAccount,
@@ -26,6 +27,7 @@ import {
   mute,
   newOAuthState,
   reopenDue,
+  restoreAccount,
   takeOAuthState,
   undo,
   upsertAccount,
@@ -118,8 +120,9 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
     await ensureOwner(env.DB, ownerEmail);
     const existing = await getAccount(env.DB, id);
     const stub = pollerStub(env, id);
+    let accountSaved = false;
     try {
-      await stub.signIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats });
+      await stub.stageSignIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats });
       await upsertAccount(env.DB, {
         id,
         source: "basecamp",
@@ -129,7 +132,16 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
         label: seats.map((s) => s.name).join(", "),
         hookPath: randomToken(),
       });
+      accountSaved = true;
+      await stub.commitSignIn();
     } catch (e) {
+      try {
+        await stub.cancelSignIn();
+      } catch {}
+      if (accountSaved) {
+        if (existing) await restoreAccount(env.DB, existing);
+        else await deleteAccount(env.DB, id);
+      }
       if (!existing) {
         try {
           await stub.disconnect();

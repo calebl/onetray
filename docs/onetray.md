@@ -52,8 +52,9 @@ Connect. No multi-user UI or Access-policy work is in this version.
 
 ## Items
 
-An item is one notification that reached one of the owner's own seats, or one new comment or
-chat line a notification pointed at. Every item carries:
+An item is one notification that reached one of the owner's own seats, one fetched new comment
+or chat line a notification pointed at, or a visible handoff when a thread exceeds the read cap.
+Every item carries:
 
 | Field | Meaning |
 | --- | --- |
@@ -117,7 +118,8 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 | Slack (later) | user token (`authed_user`) per workspace | `auth.test` user id equals `authed_user.id` |
 
 A mismatch halts the account (status `reauth`): it reads nothing until the owner signs in again.
-A refused token (401) is refreshed once; if that fails too, the account halts the same way.
+A refused access token (401) is refreshed once. Basecamp's `invalid_grant` response halts the
+account for sign-in again; network, rate-limit and server failures keep the account retrying.
 
 ## The Basecamp source
 
@@ -136,7 +138,7 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   owner already read it in Basecamp, provided it still appears in the bounded readings snapshot.
 - **Unchanged** notifications read nothing more.
 - **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
-  Ping) runs one read of that thread, and every new comment or line becomes its own item. Each
+  Ping) runs one bounded read of that thread, and each fetched new comment or line becomes its own item. Each
   thread keeps its own cursor (the newest comment or line id read there). A thread's first read
   starts at the notification's first unread entry (its `readable_identifier`), or, when it names
   none, at when it became unread (with basecamp-mate's 60-second slack). The owner's own comments
@@ -145,9 +147,10 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   is a `mention`. A mention notification for a comment already listed lists it again under the
   same key, which upgrades the stored item to a mention instead of adding a second one.
 - **Thread pages.** Comments are read oldest first for up to 20 pages; chat lines are read
-  newest first for up to four pages or until the saved cursor is reached. If activity exceeds
-  either cap, every fetched entry becomes an item and onetray adds a visible “more in this
-  thread than onetray read - open in Basecamp” item linking back to the thread.
+  newest first for up to four pages or until the saved cursor is reached. If new activity exceeds
+  either cap, the fetched entries become items and onetray adds a visible “more in this thread than
+  onetray read - open in Basecamp” item linking back to the thread. Entries omitted beyond the cap
+  are read in Basecamp through that handoff, not delivered as separate tray items.
 - **A notification about the recording itself** (an assignment, a completion, a new message, a
   check-in reminder) is one item when it becomes active, whether still unread or read between
   polls. Its text is Basecamp's `content_excerpt`, visibly marked as an excerpt, and its link opens
@@ -162,8 +165,8 @@ cursor: when it last became unread (`unread_at`), else when it changed.
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
   it; a failed readings read changes nothing.
 - **Limits:** one sign-in may contain up to 10 Basecamp accounts. At that limit the OAuth
-  callback and an hourly identity-check poll fit in one Workers Free invocation. Webhook
-  registration stays within the per-call limit and may continue across several calls. Workers
+  callback and an hourly identity-check poll fit in one Workers Free invocation. Each webhook
+  registration attempt stays within the per-call limit. Workers
   Paid's higher subrequest limit is the lever for raising the seat limit later. A poll budgets 40 Basecamp
   requests; notifications past that wait for the next read, 10 seconds later. The poller
   persists a round-robin seat resume point so a busy earlier seat cannot starve later seats.
@@ -179,10 +182,12 @@ cursor: when it last became unread (`unread_at`), else when it changed.
 Basecamp webhooks are per project, unsigned, and do not cover Campfire, so they are never a
 source of items. On the owner's explicit request (Accounts, "Register wake webhooks"), onetray
 registers one per project the owner can add webhooks to, pointing at
-`/hooks/basecamp/<account id>/<random path segment>`. The screen repeats budget-bounded server
-calls automatically, skipping projects already registered or remembered as refused and showing
-progress, so the owner clicks once even when a grant has many projects. Projects that answer 403
-or 404 are reported as polling-only. Registered and refused project results are cached rather than
+`/hooks/basecamp/<account id>/<random path segment>`. Registration is best-effort within each
+call's request budget. The screen repeats calls while they add a webhook or newly classify a project
+as refused, then stops if a call makes no progress with “N project(s) left without a wake webhook;
+polling covers them.” Project-heavy grants may leave projects without wake webhooks, so this costs
+latency rather than items. Projects
+that answer 403 or 404 are reported as polling-only. Registered and refused project results are cached rather than
 revalidated in phase 1, so a webhook deleted or disabled in Basecamp is not recreated by another
 registration click. Disconnecting and connecting again clears that cache; the owner can then run
 registration again. A delivery to the hook path only wakes the account's poller (at most one read
@@ -210,7 +215,8 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
   (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` preserves existing rows while
   changing account ids to the user-scoped form and marks those accounts for sign-in again;
-  `0005_item_text_provenance.sql` records whether stored item text is an excerpt.
+  `0005_item_text_provenance.sql` records whether stored item text is an excerpt and marks existing
+  `reading:*` notification rows as excerpts.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification

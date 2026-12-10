@@ -9,9 +9,9 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { BasecampApi, BasecampError, BudgetSpent } from "./basecamp/api";
-import { refreshToken } from "./basecamp/oauth";
+import { RefreshRejected, refreshToken } from "./basecamp/oauth";
 import { readSeat, type Seat, type SeatState } from "./basecamp/reader";
-import type { BcToken } from "./basecamp/types";
+import type { BcProject, BcToken } from "./basecamp/types";
 import { seal, unseal } from "./crypto";
 import { insertItems, setAccountStatus } from "./db";
 import type { Env } from "./env";
@@ -56,6 +56,17 @@ export interface ConnectInput {
   seats: Seat[];
 }
 
+interface PendingSignIn {
+  grant: string;
+  accountId: string;
+  identityId: string;
+  identityName: string | null;
+  identityEmail: string | null;
+  seats: Seat[];
+  checkedAt: number;
+  alarm: number;
+}
+
 export interface PollerStatus {
   connected: boolean;
   seats: string[];
@@ -98,21 +109,34 @@ export class AccountPoller extends DurableObject<Env> {
     return this.saveGrant(await refreshToken(this.env, app, grant.refresh!), grant.refresh);
   }
 
-  /** Store a fresh grant (sign-in or sign-in again) and read at once. Cursors of seats still in the grant are kept. */
-  async signIn(input: ConnectInput): Promise<void> {
+  async stageSignIn(input: ConnectInput): Promise<void> {
     if (input.seats.length > MAX_SEATS) throw new Error(`a Basecamp sign-in may contain at most ${MAX_SEATS} accounts`);
-    const grant = this.newGrant(input.token);
-    const sealedGrant = await seal(this.env.TOKEN_KEY, JSON.stringify(grant));
     const now = Date.now();
+    const pending: PendingSignIn = {
+      grant: await seal(this.env.TOKEN_KEY, JSON.stringify(this.newGrant(input.token))),
+      accountId: input.accountId,
+      identityId: input.identityId,
+      identityName: input.identityName,
+      identityEmail: input.identityEmail,
+      seats: input.seats,
+      checkedAt: now,
+      alarm: now + 500,
+    };
+    await this.ctx.storage.put("pending-signin", pending);
+  }
+
+  async commitSignIn(): Promise<void> {
     await this.ctx.storage.transaction(async (storage) => {
+      const pending = await storage.get<PendingSignIn>("pending-signin");
+      if (!pending) throw new Error("no sign-in is ready to commit");
       const old = await storage.get<Meta>("meta");
       const meta: Meta = {
-        accountId: input.accountId,
-        identityId: input.identityId,
-        identityName: input.identityName,
-        identityEmail: input.identityEmail,
-        seats: input.seats,
-        checkedAt: now,
+        accountId: pending.accountId,
+        identityId: pending.identityId,
+        identityName: pending.identityName,
+        identityEmail: pending.identityEmail,
+        seats: pending.seats,
+        checkedAt: pending.checkedAt,
         lastReadAt: old?.lastReadAt ?? null,
         halted: null,
         lastCause: null,
@@ -120,10 +144,15 @@ export class AccountPoller extends DurableObject<Env> {
         webhooks: old?.webhooks ?? {},
         nextSeatIndex: old?.nextSeatIndex ?? 0,
       };
-      await storage.put("grant", sealedGrant);
+      await storage.put("grant", pending.grant);
       await storage.put("meta", meta);
-      await storage.setAlarm(now + 500);
+      await storage.delete("pending-signin");
+      await storage.setAlarm(pending.alarm);
     });
+  }
+
+  async cancelSignIn(): Promise<void> {
+    await this.ctx.storage.delete("pending-signin");
   }
 
   /** A webhook or the owner asked for a read now: move the alarm sooner, at most one read per 5 seconds. */
@@ -217,14 +246,19 @@ export class AccountPoller extends DurableObject<Env> {
       await setAccountStatus(db, id, "ok", notes.length ? notes.join("; ").slice(0, 500) : null);
       return pending > 0 ? 10_000 : POLL_MS;
     } catch (e) {
+      if (e instanceof RefreshRejected) return this.halt(meta, "Basecamp rejected the refresh grant; sign in again");
       if (e instanceof BasecampError && e.status === 401) {
         if (grant.refresh && !meta.lastCause?.startsWith("401")) {
           try {
             await this.refresh(grant);
             meta.checkedAt = 0;
             return this.fail(meta, "error", "401: token refreshed, reading again", 2000);
-          } catch {
-            /* fall through: sign in again */
+          } catch (refreshError) {
+            if (refreshError instanceof RefreshRejected) return this.halt(meta, "Basecamp rejected the refresh grant; sign in again");
+            if (refreshError instanceof BasecampError && refreshError.status === 429) {
+              return this.fail(meta, "error", "token refresh rate limited by Basecamp (429)", Math.max(refreshError.retryAfter ?? 30, 10) * 1000);
+            }
+            return this.fail(meta, "error", `token refresh failed: ${(refreshError as Error).message}`.slice(0, 300), RETRY_MS);
           }
         }
         return this.halt(meta, "Basecamp refused the sign-in (401); sign in again");
@@ -285,9 +319,9 @@ export class AccountPoller extends DurableObject<Env> {
 
   /**
    * The owner's explicit request to register a Basecamp webhook on each project they are in, as wake signals
-   * to `payloadUrl`. Never automatic. Each call does what the request budget allows; call again for the rest.
+   * to `payloadUrl`. Never automatic. Each call returns the progress it made within the request budget.
    */
-  async registerWebhooks(payloadUrl: string): Promise<{ added: number; present: number; refused: number; left: number }> {
+  async registerWebhooks(payloadUrl: string): Promise<{ added: number; present: number; refused: number; newlyRefused: number; left: number }> {
     const meta = await this.meta();
     if (!meta || meta.halted) throw new Error("account is not connected");
     let grant = await this.grant();
@@ -297,14 +331,23 @@ export class AccountPoller extends DurableObject<Env> {
     for (const seat of meta.seats) {
       if (!(await this.verifySeat(meta, api, seat))) throw new Error("account needs sign in again");
     }
-    const out = { added: 0, present: 0, refused: 0, left: 0 };
+    const out = { added: 0, present: 0, refused: 0, newlyRefused: 0, left: 0 };
     seats: for (let seatIndex = 0; seatIndex < meta.seats.length; seatIndex++) {
       const seat = meta.seats[seatIndex]!;
       if (api.remaining() < 1) {
         out.left += meta.seats.length - seatIndex;
         break;
       }
-      const projects = await api.projects(seat.href);
+      let projects: BcProject[];
+      try {
+        projects = await api.projects(seat.href);
+      } catch (e) {
+        if (e instanceof BudgetSpent || (e instanceof BasecampError && e.status === 0)) {
+          out.left += meta.seats.length - seatIndex;
+          break;
+        }
+        throw e;
+      }
       for (let projectIndex = 0; projectIndex < projects.length; projectIndex++) {
         const p = projects[projectIndex]!;
         const key = `${seat.accountId}:${p.id}`;
@@ -332,6 +375,7 @@ export class AccountPoller extends DurableObject<Env> {
           if (e instanceof BasecampError && (e.status === 403 || e.status === 404)) {
             meta.webhooks[key] = null;
             out.refused++;
+            out.newlyRefused++;
             await this.ctx.storage.put("meta", meta);
           } else throw e;
         }

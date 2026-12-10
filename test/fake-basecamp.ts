@@ -107,6 +107,7 @@ export class FakeBasecamp {
   pageSize = 0; // >0: collections are split into pages of this size with Link headers
   calls: string[] = [];
   tokenCalls: URLSearchParams[] = [];
+  tokenError: { status: number; body: string } | null = null;
   nextToken = 1;
 
   setComments(recording: number, list: BcComment[], bucket = PROJECT) {
@@ -140,6 +141,7 @@ export class FakeBasecamp {
       const params = new URLSearchParams();
       for (const [k, v] of await req.formData()) params.set(k, String(v));
       this.tokenCalls.push(params);
+      if (this.tokenError) return new Response(this.tokenError.body, { status: this.tokenError.status });
       if (this.fail.has("token")) return new Response("no", { status: 401 });
       const n = this.nextToken++;
       return Response.json({ access_token: `access-${n}`, refresh_token: `refresh-${n}`, expires_in: 1209600, token_type: "Bearer" });
