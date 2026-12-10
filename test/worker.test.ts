@@ -422,6 +422,47 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("disconnected");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
   });
+
+  it("the Accounts list reconciles a connected row whose poller grant is gone", async () => {
+    await signIn();
+    await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.deleteAll());
+
+    const listed = (await (await call("/api/accounts")).json()) as { accounts: Array<Record<string, any>> };
+
+    expect(listed.accounts[0]).toMatchObject({ status: "disconnected", poller: { connected: false } });
+    expect(listed.accounts[0]!.disconnected_at).not.toBeNull();
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("disconnected");
+  });
+
+  it("disconnecting during a read commits no items or replacement alarm", async () => {
+    await signIn();
+    bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
+    const realFetch = bc.fetch;
+    let releaseRead!: () => void;
+    const readReleased = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let reportReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => { reportReadStarted = resolve; });
+    bc.fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(String(input), init);
+      if (new URL(request.url).pathname.endsWith("/my/readings.json")) {
+        reportReadStarted();
+        await readReleased;
+      }
+      return realFetch(input, init);
+    };
+
+    await runInDurableObject(stub(), async (poller: AccountPoller) => {
+      const alarm = poller.alarm();
+      await readStarted;
+      const disconnect = poller.disconnect();
+      releaseRead();
+      await Promise.all([alarm, disconnect]);
+    });
+
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0);
+    expect((await stub().status()).connected).toBe(false);
+    expect(await runDurableObjectAlarm(stub())).toBe(false);
+  });
 });
 
 describe("the tray API", () => {
@@ -623,5 +664,16 @@ describe("webhooks and the cron", () => {
     await worker.scheduled(createScheduledController(), env);
     expect(await runDurableObjectAlarm(stub())).toBe(true);
     expect((await env.DB.prepare("SELECT state FROM items").first())!.state).toBe("open");
+  });
+
+  it("the cron reconciles a connected D1 row whose poller grant is gone", async () => {
+    await signIn();
+    await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.deleteAll());
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
+
+    await worker.scheduled(createScheduledController(), env);
+
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("disconnected");
+    expect(await runDurableObjectAlarm(stub())).toBe(false);
   });
 });

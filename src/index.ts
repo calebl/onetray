@@ -219,7 +219,15 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     const out = await Promise.all(
       rows.map(async (a) => {
         const { hook_path: _secret, ...pub } = a;
-        const poller = a.status === "disconnected" ? null : await pollerStub(env, a.id).status();
+        if (a.status === "disconnected") return { ...pub, poller: null };
+        const poller = await pollerStub(env, a.id).status();
+        if (!poller.connected) {
+          await markDisconnected(env.DB, a.id);
+          const reconciled = await getAccount(env.DB, a.id);
+          if (!reconciled) return { ...pub, status: "disconnected", status_detail: null, poller };
+          const { hook_path: _reconciledSecret, ...reconciledPublic } = reconciled;
+          return { ...reconciledPublic, poller };
+        }
         return { ...pub, poller };
       }),
     );
@@ -308,9 +316,16 @@ export default {
     const reopened = await reopenDue(env.DB);
     if (reopened) console.log(`cron: ${reopened} deferred item(s) reopened`);
     for (const a of await listAccounts(env.DB)) {
-      if (a.status === "disconnected" || a.status === "reauth") continue;
+      if (a.status === "disconnected") continue;
       try {
-        if (await pollerStub(env, a.id).ensureAlarm()) console.log(`cron: ${a.id}: alarm re-armed`);
+        const stub = pollerStub(env, a.id);
+        const status = await stub.status();
+        if (!status.connected) {
+          await markDisconnected(env.DB, a.id);
+          console.log(`cron: ${a.id}: missing grant reconciled as disconnected`);
+        } else if (a.status !== "reauth" && (await stub.ensureAlarm())) {
+          console.log(`cron: ${a.id}: alarm re-armed`);
+        }
       } catch (e) {
         console.log(`cron: ${a.id}: ${(e as Error).message}`);
       }

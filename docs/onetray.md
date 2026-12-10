@@ -228,7 +228,9 @@ registered webhook id or polling-only classification.
 One Worker at `onetray.app`: static assets for the screen; `/api/*` (the tray), `/oauth/*`
 (sign-in) and `/hooks/*` (wake-ups) run the Worker first. D1 holds the rows; the `AccountPoller`
 Durable Object (SQLite-backed) is each account's poller; a cron every 5 minutes re-arms lost
-alarms and reopens deferred items whose date came.
+alarms and reopens deferred items whose date came. If a disconnect is interrupted after the poller
+forgets its grant but before D1 records it, the Accounts page or next cron sweep settles the account
+as disconnected.
 
 Cloudflare Access protects the site; the Worker also verifies the Access JWT itself (RS256
 against the team's keys, issuer, audience, expiry) and requires its email to equal
