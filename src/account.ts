@@ -18,12 +18,13 @@ import type { Env } from "./env";
 import { agentEmails, basecampApp } from "./settings";
 
 export const POLL_MS = 30_000;
-export const MAX_SEATS = 40;
+export const MAX_SEATS = 10;
 const RETRY_MS = 60_000;
 const REFRESH_BEFORE_MS = 2 * 24 * 3600 * 1000;
 const IDENTITY_EVERY_MS = 3600 * 1000;
 /** Requests one read may make: inside the Workers Free limit of 50 subrequests, with room for D1 and a refresh. */
-export const READ_BUDGET = 40;
+export const READ_BUDGET = MAX_SEATS * 4;
+const WEBHOOK_BUDGET = MAX_SEATS * 4 + 5;
 
 interface Grant {
   access: string;
@@ -282,7 +283,7 @@ export class AccountPoller extends DurableObject<Env> {
     if (!meta || meta.halted) throw new Error("account is not connected");
     let grant = await this.grant();
     if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) grant = await this.refresh(grant);
-    const api = new BasecampApi(grant.access, this.env.USER_AGENT, 45);
+    const api = new BasecampApi(grant.access, this.env.USER_AGENT, WEBHOOK_BUDGET);
     if (!(await this.verifyIdentity(meta, api, true))) throw new Error("account needs sign in again");
     for (const seat of meta.seats) {
       if (!(await this.verifySeat(meta, api, seat))) throw new Error("account needs sign in again");
@@ -310,6 +311,7 @@ export class AccountPoller extends DurableObject<Env> {
             meta.webhooks[key] = (await api.createWebhook(seat.href, p.id, payloadUrl)).id;
             out.added++;
           }
+          await this.ctx.storage.put("meta", meta);
         } catch (e) {
           if (e instanceof BasecampError && (e.status === 403 || e.status === 404)) out.refused++;
           else throw e;

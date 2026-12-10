@@ -42,14 +42,11 @@ The Worker's own infrastructure secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY
 deploy by whoever deploys; the owner never touches them. The Basecamp app is first-time setup:
 once saved, the app cannot be replaced from onetray.
 
-**Later, for other users.** A hosted onetray for more people would ship one registered Basecamp
-app, entered once by the operator, so each user only clicks Connect. The pieces are already
-shaped for it: the redirect URI is the same for every user; the app is resolved in one place,
-`basecampApp()` in `src/settings.ts`, which the sign-in, the callback and every token refresh
-call; and settings rows are keyed by `user_id`. The change then is an operator-level app (one
-settings row outside any user, or an operator secret) that `basecampApp()` falls back to when a
-user has entered none, with the Accounts page hiding the app form when the operator's app
-exists. No multi-user work is in this version.
+**Later, for other users.** The schema needs no migration: rows carry `user_id`, account ids and
+poller names are scoped as `<user_id>~<source>-<identity id>`, and settings are keyed by user.
+The application change is to derive a user id from each Access identity instead of the current
+`owner` constant and to provide one operator-level Basecamp app so each user only clicks
+Connect. No multi-user UI or Access-policy work is in this version.
 - In phase 1 onetray writes nothing to Basecamp, with one exception the owner must ask for
   explicitly: registering per-project wake webhooks (see "Webhooks").
 
@@ -61,7 +58,7 @@ chat line a notification pointed at. Every item carries:
 | Field | Meaning |
 | --- | --- |
 | `source` | `basecamp` (later `github`, `gmail`, `slack`): shown as a mark on the row |
-| `account_id`, `account_label` | the connected sign-in, and the account it arrived on (a Basecamp account name) |
+| `account_id`, `account_label` | the user-scoped connected sign-in (`<user_id>~<source>-<identity id>`), and the account it arrived on (a Basecamp account name) |
 | `kind`, `kind_label` | what happened, in words: `mention` "mentioned you", `comment` "commented", `chat` "wrote in chat", `ping` "wrote in a Ping", `assignment` "assigned you", `completion` "completed", `checkin` "asked you (check-in)", and the notification kinds below |
 | `author_*` | who: id, name, email, and `author_role`: `agent` (a listed agent seat), `client` (the source says they are outside the team), `team`, or `unknown` |
 | `title`, `text` | one line, and the full text as fetched, rendered as text and never as HTML |
@@ -161,11 +158,13 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
   it; a failed readings read changes nothing.
-- **Limits:** one sign-in may contain up to 40 Basecamp accounts; the OAuth callback budgets
-  identity and profile verification for all of them. One poll makes at most 40 requests (inside
-  Workers Free's 50 subrequests and Basecamp's 50 requests per 10 seconds); notifications past
-  that wait for the next read, 10 seconds later. The poller persists a round-robin seat resume
-  point so a busy earlier seat cannot starve later seats. A 429 waits for `Retry-After`.
+- **Limits:** one sign-in may contain up to 10 Basecamp accounts. At that limit the OAuth
+  callback, an hourly identity-check poll, and registering one wake webhook per account all fit
+  in one Workers Free invocation under its 50-subrequest limit. Workers Paid's higher
+  subrequest limit is the lever for raising the seat limit later. A poll budgets 40 Basecamp
+  requests; notifications past that wait for the next read, 10 seconds later. The poller
+  persists a round-robin seat resume point so a busy earlier seat cannot starve later seats.
+  A 429 waits for `Retry-After`.
 - **No writes.** onetray does not mark notifications read in Basecamp in phase 1: the cursor,
   never the read flag, decides what is new, so the owner reading in Basecamp loses nothing.
 
@@ -180,11 +179,12 @@ answers 404. A missed webhook costs latency, never an item.
 
 ## Storage
 
-D1 (`migrations/0001_init.sql` through `0003_row_ownership.sql`):
+D1 (`migrations/0001_init.sql` through `0004_scope_account_ids.sql`):
 
 - `users`: the owner, with the email Access signs in as.
-- `accounts`: one row per connected sign-in, with its status (`ok`, `reauth`, `error`,
-  `disconnected`), the cause in one line, the last good read, and the webhook path. No token.
+- `accounts`: one row per connected sign-in, keyed as `<user_id>~<source>-<identity id>`, with
+  its status (`ok`, `reauth`, `error`, `disconnected`), the cause in one line, the last good
+  read, and the webhook path. No token.
 - `items` and `ledger`: as above.
 - `rules`: mute rules, made from an item, with `active` and `ended_at`.
 - Grouping inputs, filled from the first item so grouping later needs no re-import: `links`
@@ -196,9 +196,9 @@ D1 (`migrations/0001_init.sql` through `0003_row_ownership.sql`):
 - `settings` (`migrations/0002_settings.sql`): what the owner enters on the Accounts page, per
   user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
-  (`links`, `mail_ids`, `people`).
+  (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` enforces user-scoped account ids.
 
-The poller's Durable Object storage (one per sign-in, named by the account id): the sealed
+The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification
 cursors and thread cursors per seat, the round-robin seat resume point, and the registered webhook ids.
 

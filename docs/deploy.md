@@ -69,7 +69,8 @@ npm run check      # typecheck and tests (inside workerd; no network)
 
 ## Plan
 
-The account is on Workers Free. onetray fits its limits (each read makes at most 40 requests,
-under the 50-subrequest limit), but Free allows 10 ms of CPU per invocation, which a large
-`/my/readings.json` could exceed. If the Accounts page shows reads failing with a CPU limit,
-Workers Paid ($5 a month) lifts it to 30 seconds.
+The account is on Workers Free. One Basecamp sign-in is limited to 10 accounts so OAuth setup,
+an hourly identity-check poll, and wake-webhook registration fit under the 50-subrequest limit;
+each poll budgets at most 40 Basecamp requests. Workers Paid is the lever for raising that
+account limit later. Free also allows 10 ms of CPU per invocation, which a large
+`/my/readings.json` could exceed; Workers Paid ($5 a month) lifts it to 30 seconds.

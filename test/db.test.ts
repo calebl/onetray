@@ -2,6 +2,7 @@
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  accountId,
   counts,
   defer,
   drop,
@@ -18,7 +19,8 @@ import {
 import type { NewItem } from "../src/items";
 import { resetDb } from "./reset";
 
-const ACCT = "basecamp-1";
+const ACCT = accountId("basecamp", "1");
+const GH_ACCT = accountId("github", "owner");
 
 function item(key: string, o: Partial<NewItem> = {}): NewItem {
   return {
@@ -54,6 +56,30 @@ beforeEach(async () => {
   await resetDb();
   await ensureOwner(env.DB, "owner@example.com");
   await upsertAccount(env.DB, { id: ACCT, source: "basecamp", identityId: "1", identityName: "Owner", identityEmail: "o@x", label: "Honcho Design", hookPath: "h" });
+});
+
+describe("account ownership", () => {
+  it("allows two users to connect the same source identity", async () => {
+    await env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('other', 'other@example.com', '2026-12-10T00:00:00.000Z')").run();
+    await env.DB
+      .prepare(
+        "INSERT INTO accounts (id, user_id, source, identity_id, label, status, connected_at) VALUES (?, 'other', 'basecamp', '1', 'Other Basecamp', 'ok', '2026-12-10T00:00:00.000Z')",
+      )
+      .bind(accountId("basecamp", "1", "other"))
+      .run();
+    const rows = await env.DB.prepare("SELECT user_id, identity_id FROM accounts ORDER BY user_id").all();
+    expect(rows.results).toEqual([
+      { user_id: "other", identity_id: "1" },
+      { user_id: "owner", identity_id: "1" },
+    ]);
+    await expect(
+      env.DB
+        .prepare(
+          "INSERT INTO accounts (id, user_id, source, identity_id, label, status, connected_at) VALUES ('basecamp-2', 'other', 'basecamp', '2', 'Unscoped', 'ok', '2026-12-10T00:00:00.000Z')",
+        )
+        .run(),
+    ).rejects.toThrow();
+  });
 });
 
 describe("insertItems", () => {
@@ -167,7 +193,10 @@ describe("verbs", () => {
     expect(events.filter((event) => event === "done" || event === "dismissed")).toHaveLength(1);
   });
 
-  it("the source filter narrows the list", async () => {
-    expect(await listItems(env.DB, { view: "open", source: "github" })).toEqual([]);
+  it("the source filter returns only that source", async () => {
+    await upsertAccount(env.DB, { id: GH_ACCT, source: "github", identityId: "owner", identityName: "Owner", identityEmail: "owner@example.com", label: "calebl", hookPath: "gh" });
+    await insertItems(env.DB, GH_ACCT, "github", [item("github:1", { accountLabel: "calebl" })]);
+    expect((await listItems(env.DB, { view: "open", source: "basecamp" })).map((row) => row.external_key)).toEqual(["a", "b"]);
+    expect((await listItems(env.DB, { view: "open", source: "github" })).map((row) => row.external_key)).toEqual(["github:1"]);
   });
 });

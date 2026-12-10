@@ -10,6 +10,7 @@ import { BasecampApi, BasecampError } from "./basecamp/api";
 import { authorizeUrl, exchangeCode, redirectUri } from "./basecamp/oauth";
 import type { Seat } from "./basecamp/reader";
 import {
+  accountId,
   counts,
   defer,
   drop,
@@ -112,11 +113,11 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
       seats.push({ accountId: a.id, name: a.name, href: a.href, appHref: a.app_href, personId: me.id, personSgid: me.attachable_sgid ?? null });
     }
     const identityId = String(auth.identity.id);
-    const accountId = `basecamp-${identityId}`;
+    const id = accountId("basecamp", identityId);
     const identityName = [auth.identity.first_name, auth.identity.last_name].filter(Boolean).join(" ") || null;
     await ensureOwner(env.DB, ownerEmail);
     await upsertAccount(env.DB, {
-      id: accountId,
+      id,
       source: "basecamp",
       identityId,
       identityName,
@@ -124,8 +125,17 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
       label: seats.map((s) => s.name).join(", "),
       hookPath: randomToken(),
     });
-    await pollerStub(env, accountId).signIn({ accountId, token, identityId, identityName, identityEmail: email, seats });
-    return Response.redirect(`${env.PUBLIC_URL.replace(/\/+$/, "")}/accounts?connected=${encodeURIComponent(accountId)}`, 302);
+    const stub = pollerStub(env, id);
+    try {
+      await stub.signIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats });
+    } catch (e) {
+      try {
+        await stub.disconnect();
+      } catch {}
+      await markDisconnected(env.DB, id);
+      throw e;
+    }
+    return Response.redirect(`${env.PUBLIC_URL.replace(/\/+$/, "")}/accounts?connected=${encodeURIComponent(id)}`, 302);
   } catch (e) {
     const msg = e instanceof BasecampError ? e.message : (e as Error).message;
     return page("Basecamp sign-in failed", msg, 502);

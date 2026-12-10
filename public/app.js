@@ -355,7 +355,7 @@ async function loadAccounts(generation = ++state.loadGeneration) {
         acts.push(el("button", { title: "Ask Basecamp to ping onetray when something changes in each of your projects (visible to project admins)", onclick: async () => {
           if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
           const r = await act(a.id, "webhooks");
-          if (r) alert(`Webhooks: ${r.added} added, ${r.present} already there, ${r.refused} refused${r.left ? `, ${r.left} left: press again` : ""}.`);
+          if (r) alert(`Webhooks: ${r.added} added, ${r.present} already there, ${r.refused} refused${r.left ? `, ${r.left} left` : ""}.`);
         } }, "Register wake webhooks"));
       }
       acts.push(el("a", { href: "/oauth/basecamp/start", class: a.status === "reauth" ? "btn primary" : "btn" }, a.status === "disconnected" ? "Connect again" : "Sign in again"));

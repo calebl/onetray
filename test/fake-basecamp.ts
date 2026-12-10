@@ -100,7 +100,7 @@ export class FakeBasecamp {
   comments = new Map<string, BcComment[]>(); // "<bucket>:<recording>"
   lines = new Map<string, BcComment[]>(); // "<bucket>:<chat>"
   projects = [{ id: PROJECT, name: "The Leto Laptop" }];
-  hooks = new Map<number, { id: number; payload_url: string }[]>();
+  hooks = new Map<string, { id: number; payload_url: string }[]>();
   /** Substrings of a path (or "token") whose calls answer `failStatus`. */
   fail = new Set<string>();
   failStatus = 500;
@@ -169,11 +169,12 @@ export class FakeBasecamp {
     m = /^\/buckets\/(\d+)\/webhooks\.json$/.exec(local);
     if (m) {
       const bucket = Number(m[1]);
-      const list = this.hooks.get(bucket) ?? [];
+      const key = `${account.id}:${bucket}`;
+      const list = this.hooks.get(key) ?? [];
       if (req.method === "POST") {
         const body = (await req.json()) as { payload_url: string };
         const hook = { id: 500 + list.length, payload_url: body.payload_url };
-        this.hooks.set(bucket, [...list, hook]);
+        this.hooks.set(key, [...list, hook]);
         return Response.json(hook, { status: 201 });
       }
       return Response.json(list);

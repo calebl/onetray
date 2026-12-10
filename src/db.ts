@@ -52,6 +52,10 @@ export interface ItemRow {
   processed_at: string | null;
 }
 
+export function accountId(source: string, identityId: string, userId = OWNER_ID): string {
+  return `${userId}~${source}-${identityId}`;
+}
+
 export async function ensureOwner(db: D1Database, email: string): Promise<void> {
   await db
     .prepare("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET email = excluded.email")
@@ -89,21 +93,21 @@ export async function listAccounts(db: D1Database): Promise<AccountRow[]> {
 export async function setAccountStatus(db: D1Database, id: string, status: string, detail: string | null, at = nowIso()): Promise<void> {
   if (status === "ok") {
     await db
-      .prepare("UPDATE accounts SET status = 'ok', status_detail = ?, last_ok_at = ? WHERE id = ? AND status <> 'disconnected'")
-      .bind(detail, at, id)
+      .prepare("UPDATE accounts SET status = 'ok', status_detail = ?, last_ok_at = ? WHERE id = ? AND user_id = ? AND status <> 'disconnected'")
+      .bind(detail, at, id, OWNER_ID)
       .run();
   } else {
     await db
-      .prepare("UPDATE accounts SET status = ?, status_detail = ?, last_error_at = ? WHERE id = ? AND status <> 'disconnected'")
-      .bind(status, detail, at, id)
+      .prepare("UPDATE accounts SET status = ?, status_detail = ?, last_error_at = ? WHERE id = ? AND user_id = ? AND status <> 'disconnected'")
+      .bind(status, detail, at, id, OWNER_ID)
       .run();
   }
 }
 
 export async function markDisconnected(db: D1Database, id: string): Promise<void> {
   await db
-    .prepare("UPDATE accounts SET status = 'disconnected', status_detail = NULL, disconnected_at = ? WHERE id = ?")
-    .bind(nowIso(), id)
+    .prepare("UPDATE accounts SET status = 'disconnected', status_detail = NULL, disconnected_at = ? WHERE id = ? AND user_id = ?")
+    .bind(nowIso(), id, OWNER_ID)
     .run();
 }
 
@@ -370,6 +374,9 @@ export async function undo(db: D1Database, id: number, now = nowIso()): Promise<
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, at) SELECT ?, ?, 'unmuted', id, ? FROM rules WHERE id IN (${activeRules})`)
       .bind(OWNER_ID, id, now, OWNER_ID, id),
     db
+      .prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE user_id = ? AND state = 'processed' AND outcome = 'skipped' AND ${skippedLast}`)
+      .bind(OWNER_ID, OWNER_ID, id),
+    db
       .prepare(
         `INSERT INTO ledger (user_id, item_id, event, via, rule_id, at)
          SELECT ?, l.item_id, 'reopened', 'unmute', l.rule_id, ? FROM ledger l
@@ -377,9 +384,6 @@ export async function undo(db: D1Database, id: number, now = nowIso()): Promise<
            AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id)`,
       )
       .bind(OWNER_ID, now, OWNER_ID, id),
-    db
-      .prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE user_id = ? AND state = 'processed' AND outcome = 'skipped' AND ${skippedLast}`)
-      .bind(OWNER_ID, OWNER_ID, id),
     db.prepare(`UPDATE rules SET active = 0, ended_at = ? WHERE id IN (${activeRules})`).bind(now, OWNER_ID, id),
     db.prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE ${eligible}`).bind(id, OWNER_ID),
   ]);

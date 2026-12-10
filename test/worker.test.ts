@@ -6,14 +6,15 @@
 import { createScheduledController, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pollerStub, type AccountPoller } from "../src/account";
+import { MAX_SEATS, pollerStub, type AccountPoller } from "../src/account";
+import { accountId } from "../src/db";
 import worker from "../src/index";
 import { base64url } from "../src/util";
 import { comment, FakeBasecamp, IDENTITY, note, OWNER } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
 const ORIGIN = "https://onetray.app";
-const ACCOUNT_ID = `basecamp-${IDENTITY.id}`;
+const ACCOUNT_ID = accountId("basecamp", String(IDENTITY.id));
 
 let bc: FakeBasecamp;
 let keys: CryptoKeyPair;
@@ -46,6 +47,14 @@ async function setUp(): Promise<void> {
   }
   const agents = await call("/api/settings/agents", { method: "POST", body: JSON.stringify({ emails: "Agent@Example.com" }) });
   expect(agents.status).toBe(200);
+}
+
+function seats(count: number): void {
+  bc.accounts = Array.from({ length: count }, (_, i) => {
+    const id = 10_000 + i;
+    bc.profiles.set(id, { ...OWNER });
+    return { product: "bc3", id, name: `Seat ${i + 1}`, href: `https://3.basecampapi.com/${id}`, app_href: `https://3.basecamp.com/${id}` };
+  });
 }
 
 async function signIn(): Promise<void> {
@@ -216,45 +225,54 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
   });
 
-  it("refreshes a refused token once, then reads again", async () => {
+  it("refreshes a refused token once, then uses the refreshed token", async () => {
     await signIn();
     await runDurableObjectAlarm(stub());
     const realFetch = bc.fetch;
-    let refuse = true;
+    const authorizations: string[] = [];
     bc.fetch = async (input, init) => {
       const req = input instanceof Request ? input : new Request(String(input), init);
-      if (refuse && req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
+      const authorization = req.headers.get("authorization") ?? "";
+      if (authorization) authorizations.push(authorization);
+      if (authorization === "Bearer access-1") return new Response("expired", { status: 401 });
       return realFetch(input, init);
     };
     await runDurableObjectAlarm(stub());
     expect(bc.tokenCalls.at(-1)!.get("grant_type")).toBe("refresh_token");
     expect(bc.tokenCalls.at(-1)!.get("refresh_token")).toBe("refresh-1");
-    refuse = false;
     bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
     await runDurableObjectAlarm(stub());
+    expect(authorizations).toContain("Bearer access-2");
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
   });
 
-  it("connects a large grant through OAuth and rotates seats when the poll budget runs out", async () => {
+  it("accepts the seat limit, refuses one over, and polls every supported seat", async () => {
     await setUp();
-    bc.accounts = Array.from({ length: 40 }, (_, i) => {
-      const id = 10_000 + i;
-      bc.profiles.set(id, { ...OWNER });
-      return { product: "bc3", id, name: `Seat ${i + 1}`, href: `https://3.basecampapi.com/${id}`, app_href: `https://3.basecamp.com/${id}` };
-    });
-    const start = await call("/oauth/basecamp/start");
-    const state = new URL(start.headers.get("location")!).searchParams.get("state");
-    const back = await call(`/oauth/basecamp/callback?code=large&state=${state}`);
-    expect(back.status).toBe(302);
-    expect((await stub().status()).seats).toHaveLength(40);
+    seats(MAX_SEATS + 1);
+    let start = await call("/oauth/basecamp/start");
+    let state = new URL(start.headers.get("location")!).searchParams.get("state");
+    let back = await call(`/oauth/basecamp/callback?code=too-many&state=${state}`);
+    expect(back.status).toBe(400);
+    expect(await back.text()).toContain(`up to ${MAX_SEATS}`);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
 
-    await runDurableObjectAlarm(stub());
-    const meta = await runInDurableObject(stub(), (_o: AccountPoller, storage) => storage.storage.get<any>("meta"));
-    expect(meta.nextSeatIndex).toBe(20);
+    seats(MAX_SEATS);
+    start = await call("/oauth/basecamp/start");
+    state = new URL(start.headers.get("location")!).searchParams.get("state");
+    back = await call(`/oauth/basecamp/callback?code=at-limit&state=${state}`);
+    expect(back.status).toBe(302);
+    expect((await stub().status()).seats).toHaveLength(MAX_SEATS);
+    await runInDurableObject(stub(), async (_o: AccountPoller, storage) => {
+      const meta = await storage.storage.get<any>("meta");
+      meta.checkedAt = 0;
+      await storage.storage.put("meta", meta);
+    });
     bc.calls = [];
     await runDurableObjectAlarm(stub());
-    expect(bc.calls.some((c) => c.includes("/10020/my/readings.json"))).toBe(true);
+    expect(bc.calls.filter((entry) => entry.includes("/my/readings.json"))).toHaveLength(MAX_SEATS);
+    expect(bc.calls.some((entry) => entry.includes("launchpad.37signals.com/authorization.json"))).toBe(true);
+    expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
   });
 
   it("a failed read keeps every cursor and records the cause", async () => {
@@ -398,6 +416,14 @@ describe("webhooks and the cron", () => {
     expect(res.status).toBe(500);
     expect([...bc.hooks.values()].flat()).toHaveLength(0);
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("reauth");
+  });
+
+  it("registers every wake webhook in one call at the seat limit", async () => {
+    seats(MAX_SEATS);
+    await signIn();
+    const res = (await (await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" })).json()) as Record<string, number>;
+    expect(res).toMatchObject({ added: MAX_SEATS, present: 0, refused: 0, left: 0 });
+    expect([...bc.hooks.values()].flat()).toHaveLength(MAX_SEATS);
   });
 
   it("registers wake webhooks only when the owner asks, once per project", async () => {
