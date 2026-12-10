@@ -6,11 +6,11 @@
 import { createScheduledController, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_SEATS, pollerStub, type AccountPoller } from "../src/account";
+import { pollerStub, type AccountPoller } from "../src/account";
 import { accountId } from "../src/db";
 import worker from "../src/index";
 import { base64url } from "../src/util";
-import { comment, FakeBasecamp, IDENTITY, note, OWNER } from "./fake-basecamp";
+import { comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
 const ORIGIN = "https://onetray.app";
@@ -249,20 +249,20 @@ describe("Basecamp sign-in and the poller", () => {
 
   it("accepts the seat limit, refuses one over, and polls every supported seat", async () => {
     await setUp();
-    seats(MAX_SEATS + 1);
+    seats(11);
     let start = await call("/oauth/basecamp/start");
     let state = new URL(start.headers.get("location")!).searchParams.get("state");
     let back = await call(`/oauth/basecamp/callback?code=too-many&state=${state}`);
     expect(back.status).toBe(400);
-    expect(await back.text()).toContain(`up to ${MAX_SEATS}`);
+    expect(await back.text()).toContain("up to 10");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
 
-    seats(MAX_SEATS);
+    seats(10);
     start = await call("/oauth/basecamp/start");
     state = new URL(start.headers.get("location")!).searchParams.get("state");
     back = await call(`/oauth/basecamp/callback?code=at-limit&state=${state}`);
     expect(back.status).toBe(302);
-    expect((await stub().status()).seats).toHaveLength(MAX_SEATS);
+    expect((await stub().status()).seats).toHaveLength(10);
     await runInDurableObject(stub(), async (_o: AccountPoller, storage) => {
       const meta = await storage.storage.get<any>("meta");
       meta.checkedAt = 0;
@@ -270,7 +270,7 @@ describe("Basecamp sign-in and the poller", () => {
     });
     bc.calls = [];
     await runDurableObjectAlarm(stub());
-    expect(bc.calls.filter((entry) => entry.includes("/my/readings.json"))).toHaveLength(MAX_SEATS);
+    expect(bc.calls.filter((entry) => entry.includes("/my/readings.json"))).toHaveLength(10);
     expect(bc.calls.some((entry) => entry.includes("launchpad.37signals.com/authorization.json"))).toBe(true);
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("ok");
   });
@@ -418,12 +418,22 @@ describe("webhooks and the cron", () => {
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("reauth");
   });
 
-  it("registers every wake webhook in one call at the seat limit", async () => {
-    seats(MAX_SEATS);
+  it("registers every project across repeated API calls at the seat limit", async () => {
+    seats(10);
+    bc.projects = [{ id: PROJECT, name: "The Leto Laptop" }, { id: PROJECT + 1, name: "Another Project" }];
     await signIn();
-    const res = (await (await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" })).json()) as Record<string, number>;
-    expect(res).toMatchObject({ added: MAX_SEATS, present: 0, refused: 0, left: 0 });
-    expect([...bc.hooks.values()].flat()).toHaveLength(MAX_SEATS);
+    let calls = 0;
+    let left = -1;
+    do {
+      const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
+      expect(response.status).toBe(200);
+      left = ((await response.json()) as Record<string, number>).left;
+      calls++;
+    } while (left > 0 && calls < 10);
+    expect(calls).toBeGreaterThan(1);
+    expect(left).toBe(0);
+    expect(bc.hooks.size).toBe(20);
+    expect([...bc.hooks.values()].every((hooks) => hooks.length === 1)).toBe(true);
   });
 
   it("registers wake webhooks only when the owner asks, once per project", async () => {

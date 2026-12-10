@@ -65,7 +65,7 @@ describe("account ownership", () => {
       .prepare(
         "INSERT INTO accounts (id, user_id, source, identity_id, label, status, connected_at) VALUES (?, 'other', 'basecamp', '1', 'Other Basecamp', 'ok', '2026-12-10T00:00:00.000Z')",
       )
-      .bind(accountId("basecamp", "1", "other"))
+      .bind("other~basecamp-1")
       .run();
     const rows = await env.DB.prepare("SELECT user_id, identity_id FROM accounts ORDER BY user_id").all();
     expect(rows.results).toEqual([

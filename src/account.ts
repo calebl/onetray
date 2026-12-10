@@ -289,17 +289,23 @@ export class AccountPoller extends DurableObject<Env> {
       if (!(await this.verifySeat(meta, api, seat))) throw new Error("account needs sign in again");
     }
     const out = { added: 0, present: 0, refused: 0, left: 0 };
-    for (const seat of meta.seats) {
+    seats: for (let seatIndex = 0; seatIndex < meta.seats.length; seatIndex++) {
+      const seat = meta.seats[seatIndex]!;
+      if (api.remaining() < 1) {
+        out.left += meta.seats.length - seatIndex;
+        break;
+      }
       const projects = await api.projects(seat.href);
-      for (const p of projects) {
+      for (let projectIndex = 0; projectIndex < projects.length; projectIndex++) {
+        const p = projects[projectIndex]!;
         const key = `${seat.accountId}:${p.id}`;
         if (meta.webhooks[key]) {
           out.present++;
           continue;
         }
         if (api.remaining() < 2) {
-          out.left++;
-          continue;
+          out.left += projects.length - projectIndex + meta.seats.length - seatIndex - 1;
+          break seats;
         }
         try {
           const hooks = await api.webhooks(seat.href, p.id);

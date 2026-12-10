@@ -159,9 +159,9 @@ cursor: when it last became unread (`unread_at`), else when it changed.
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
   it; a failed readings read changes nothing.
 - **Limits:** one sign-in may contain up to 10 Basecamp accounts. At that limit the OAuth
-  callback, an hourly identity-check poll, and registering one wake webhook per account all fit
-  in one Workers Free invocation under its 50-subrequest limit. Workers Paid's higher
-  subrequest limit is the lever for raising the seat limit later. A poll budgets 40 Basecamp
+  callback and an hourly identity-check poll fit in one Workers Free invocation. Webhook
+  registration stays within the per-call limit and may continue across several calls. Workers
+  Paid's higher subrequest limit is the lever for raising the seat limit later. A poll budgets 40 Basecamp
   requests; notifications past that wait for the next read, 10 seconds later. The poller
   persists a round-robin seat resume point so a busy earlier seat cannot starve later seats.
   A 429 waits for `Retry-After`.
@@ -173,9 +173,11 @@ cursor: when it last became unread (`unread_at`), else when it changed.
 Basecamp webhooks are per project, unsigned, and do not cover Campfire, so they are never a
 source of items. On the owner's explicit request (Accounts, "Register wake webhooks"), onetray
 registers one per project the owner can add webhooks to, pointing at
-`/hooks/basecamp/<account id>/<random path segment>`. A delivery to that path only wakes the
-account's poller (at most one read per 5 seconds); the payload is never read. Any other path
-answers 404. A missed webhook costs latency, never an item.
+`/hooks/basecamp/<account id>/<random path segment>`. The screen repeats budget-bounded server
+calls automatically, skipping projects already registered and showing progress, so the owner
+clicks once even when a grant has many projects. A delivery to that path only wakes the account's
+poller (at most one read per 5 seconds); the payload is never read. Any other path answers 404.
+A missed webhook costs latency, never an item.
 
 ## Storage
 

@@ -354,8 +354,7 @@ async function loadAccounts(generation = ++state.loadGeneration) {
         acts.push(el("button", { onclick: async () => { await act(a.id, "read"); } }, "Read now"));
         acts.push(el("button", { title: "Ask Basecamp to ping onetray when something changes in each of your projects (visible to project admins)", onclick: async () => {
           if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
-          const r = await act(a.id, "webhooks");
-          if (r) alert(`Webhooks: ${r.added} added, ${r.present} already there, ${r.refused} refused${r.left ? `, ${r.left} left` : ""}.`);
+          await registerWebhooks(a.id);
         } }, "Register wake webhooks"));
       }
       acts.push(el("a", { href: "/oauth/basecamp/start", class: a.status === "reauth" ? "btn primary" : "btn" }, a.status === "disconnected" ? "Connect again" : "Sign in again"));
@@ -398,6 +397,33 @@ async function loadAccounts(generation = ++state.loadGeneration) {
     banner(null);
   } catch (e) {
     if (generation === state.loadGeneration) banner(e.message);
+  }
+}
+
+async function registerWebhooks(id) {
+  let previous = -1;
+  let added = 0;
+  for (;;) {
+    try {
+      const r = await api(`accounts/${encodeURIComponent(id)}/webhooks`, {});
+      added += r.added;
+      const completed = r.added + r.present + r.refused;
+      banner(`Registering wake webhooks… ${completed} project(s) checked${r.left ? `, at least ${r.left} left` : ""}.`);
+      if (r.left === 0) {
+        banner(null);
+        alert(`Webhooks: ${completed} project(s) checked, ${added} added, ${r.refused} refused.`);
+        if (state.view === "accounts") loadAccounts();
+        return;
+      }
+      if (completed <= previous) {
+        banner("Webhook registration made no progress. Try again later.");
+        return;
+      }
+      previous = completed;
+    } catch (e) {
+      banner(`Webhook registration stopped: ${e.message}`);
+      return;
+    }
   }
 }
 
@@ -450,10 +476,11 @@ function go(path) {
   route();
 }
 document.addEventListener("keydown", (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
-  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
-  if (typing) {
-    if (e.key === "Escape") document.activeElement.blur();
+  if (e.metaKey || e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
+  const target = e.target instanceof Element ? e.target : null;
+  const interactive = target?.closest('a[href],button,input,select,textarea,[contenteditable]:not([contenteditable="false"])');
+  if (interactive) {
+    if (e.key === "Escape" && /^(INPUT|SELECT|TEXTAREA)$/.test(interactive.tagName)) interactive.blur();
     return;
   }
   const it = state.items[state.sel];
@@ -461,19 +488,20 @@ document.addEventListener("keydown", (e) => {
   switch (e.key) {
     case "j": select(state.sel + 1, true); break;
     case "k": select(state.sel - 1, true); break;
-    case "Enter": if (it) toggle(it.id); break;
-    case "o": if (it?.url) openItem(it); break;
-    case "d": if (it && !processed) verb(it, "done"); break;
-    case "s": if (it && !processed) deferTo(it, tomorrowNine()); break;
-    case "x": if (it && !processed) dropItem(it); break;
-    case "m": if (it && !processed) muteItem(it, "thread"); break;
-    case "u": if (it && state.view !== "open") verb(it, "undo"); break;
+    case "Enter": if (!it) return; toggle(it.id); break;
+    case "o": if (!it?.url) return; openItem(it); break;
+    case "d": if (!it || processed) return; verb(it, "done"); break;
+    case "s": if (!it || processed) return; deferTo(it, tomorrowNine()); break;
+    case "x": if (!it || processed) return; dropItem(it); break;
+    case "m": if (!it || processed) return; muteItem(it, "thread"); break;
+    case "u": if (!it || state.view === "open") return; verb(it, "undo"); break;
     case "1": go("/"); break;
     case "2": go("/deferred"); break;
     case "3": go("/processed"); break;
     case "?": $("#help").showModal(); break;
     default: return;
   }
+  e.preventDefault();
 });
 
 // Fresh items without a reload: every 30 seconds while the page is visible and nothing is expanded.

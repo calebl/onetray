@@ -70,7 +70,8 @@ npm run check      # typecheck and tests (inside workerd; no network)
 ## Plan
 
 The account is on Workers Free. One Basecamp sign-in is limited to 10 accounts so OAuth setup,
-an hourly identity-check poll, and wake-webhook registration fit under the 50-subrequest limit;
-each poll budgets at most 40 Basecamp requests. Workers Paid is the lever for raising that
+an hourly identity-check poll, and each budget-bounded wake-webhook registration call fit under
+the 50-subrequest limit; the screen continues registration calls automatically when needed.
+Each poll budgets at most 40 Basecamp requests. Workers Paid is the lever for raising that
 account limit later. Free also allows 10 ms of CPU per invocation, which a large
 `/my/readings.json` could exceed; Workers Paid ($5 a month) lifts it to 30 seconds.

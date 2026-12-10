@@ -153,7 +153,7 @@ export class FakeBasecamp {
         accounts: this.accounts,
       });
     }
-    const account = this.accounts.find((a) => path.startsWith(`/${a.id}/`));
+    const account = this.accounts.find((a) => url.origin === new URL(a.href).origin && path.startsWith(`/${a.id}/`));
     if (!account) return new Response("not found", { status: 404 });
     const local = path.replace(`/${account.id}`, "");
     if (local === "/my/profile.json") return Response.json(this.profiles.get(account.id) ?? this.profile);
