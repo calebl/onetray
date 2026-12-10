@@ -14,6 +14,14 @@ import { resetDb } from "./reset";
 const ORIGIN = "https://onetray.app";
 const ACCOUNT_ID = "owner~basecamp-9999999";
 
+type WebhookProgress = {
+  added: number;
+  present: number;
+  refused: number;
+  newlyRefused: number;
+  left: number;
+};
+
 let bc: FakeBasecamp;
 let keys: CryptoKeyPair;
 let jwk: JsonWebKey & { kid: string };
@@ -869,7 +877,7 @@ describe("webhooks and the cron", () => {
     do {
       const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
       expect(response.status).toBe(200);
-      left = ((await response.json()) as Record<string, number>).left;
+      left = ((await response.json()) as WebhookProgress).left;
       calls++;
     } while (left > 0 && calls < 10);
     expect(calls).toBeGreaterThan(1);
@@ -897,12 +905,12 @@ describe("webhooks and the cron", () => {
     bc.projects = Array.from({ length: 10 }, (_, i) => ({ id: PROJECT + i, name: `Project ${i + 1}` }));
     bc.pageSize = 1;
     await signIn();
-    let result: Record<string, number> = { left: 1 };
+    let result: WebhookProgress = { added: 0, present: 0, refused: 0, newlyRefused: 0, left: 1 };
     let calls = 0;
     do {
       const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
       expect(response.status).toBe(200);
-      result = (await response.json()) as Record<string, number>;
+      result = (await response.json()) as WebhookProgress;
       calls++;
     } while (result.left > 0 && (result.added > 0 || result.newlyRefused > 0) && calls < 20);
     expect(calls).toBeLessThan(20);
@@ -918,11 +926,11 @@ describe("webhooks and the cron", () => {
     for (const id of refused) bc.fail.add(`/buckets/${id}/webhooks.json`);
     await signIn();
     let calls = 0;
-    let result: Record<string, number> = { left: 1 };
+    let result: WebhookProgress = { added: 0, present: 0, refused: 0, newlyRefused: 0, left: 1 };
     do {
       const response = await call(`/api/accounts/${ACCOUNT_ID}/webhooks`, { method: "POST", body: "{}" });
       expect(response.status).toBe(200);
-      result = (await response.json()) as Record<string, number>;
+      result = (await response.json()) as WebhookProgress;
       calls++;
     } while (result.left > 0 && calls < 10);
     expect(calls).toBeGreaterThan(1);
