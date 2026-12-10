@@ -231,6 +231,7 @@ export interface ListQuery {
   view: View;
   source?: string | null;
   limit?: number;
+  offset?: number;
   now?: string;
 }
 
@@ -255,9 +256,11 @@ export async function listItems(db: D1Database, query: ListQuery): Promise<ItemR
   }
   const order =
     query.view === "open" ? "i.created_at ASC, i.id ASC" : query.view === "deferred" ? "i.defer_until ASC, i.id ASC" : "i.processed_at DESC, i.id DESC";
-  const limit = Math.min(Math.max(query.limit ?? 200, 1), 500);
+  const limit = typeof query.limit === "number" && Number.isFinite(query.limit) ? Math.min(Math.max(Math.trunc(query.limit), 1), 500) : 200;
+  const offset = typeof query.offset === "number" && Number.isFinite(query.offset) ? Math.max(Math.trunc(query.offset), 0) : 0;
+  binds.push(limit, offset);
   const r = await db
-    .prepare(`SELECT i.* FROM items i WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ${limit}`)
+    .prepare(`SELECT i.* FROM items i WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`)
     .bind(...binds)
     .all<ItemRow>();
   return r.results;

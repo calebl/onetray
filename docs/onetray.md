@@ -72,9 +72,9 @@ Every item carries:
 | `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
 | `user_id` | the owner (`owner`) for every row today, so a second user later is a row and an Access policy, not a migration |
 
-The screen shows one list with Open, Deferred and Processed and a source filter. The
-row shows the source mark, who, what, when and one line; expanding it shows the text,
-with notification excerpts visibly marked, where it came from, and the verbs.
+The screen shows one list with Open, Deferred and Processed, a source filter, and Load more
+for older rows. The row shows the source mark, who, what, when and one line; expanding it shows
+the text, with notification excerpts visibly marked, where it came from, and the verbs.
 
 ## Verbs and the ledger
 
@@ -106,7 +106,7 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 | No duplicates | `items` is unique on `(account_id, external_key)`; a replayed read inserts nothing, and the poller is single-threaded per account |
 | Order | listed by the source's `created_at`, never by arrival |
 | Nothing fails silently | a failed read keeps every cursor, records the cause on the account (shown on the Accounts page, logged once per cause), and retries; a read that ran out of its request budget leaves the rest for the next read |
-| Crash window | save, then advance: a read's items are written to D1 in one transaction before its cursors move in the poller's storage, so an eviction between the two replays the read and inserts nothing new |
+| Crash window | save, then advance: a read's items are written to D1 in one transaction before its cursors move in the poller's storage, so an eviction between the two replays the read and inserts nothing new. Disconnect stops future reads, but a D1 batch already committing may land once before the disconnect completes |
 
 ## Per-source identity check
 
@@ -214,7 +214,9 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
   user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
   (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` preserves existing rows while
-  changing account ids to the user-scoped form and marks those accounts for sign-in again;
+  changing account ids to the user-scoped form and marks those accounts for sign-in again. Because
+  D1 cannot rename a Durable Object, 0004 is safe only before any account was connected under an
+  unscoped id; that prerequisite holds for the one deployment;
   `0005_item_text_provenance.sql` records whether stored item text is an excerpt and marks existing
   `reading:*` notification rows as excerpts.
 

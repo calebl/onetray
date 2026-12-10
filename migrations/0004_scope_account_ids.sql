@@ -1,3 +1,4 @@
+-- Safe only before any account was connected under an unscoped id; live Durable Objects cannot be renamed by D1.
 PRAGMA defer_foreign_keys = ON;
 
 CREATE TABLE account_id_scope_map (

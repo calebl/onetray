@@ -10,6 +10,7 @@ const state = {
   view: "open",
   items: [],
   counts: { open: 0, deferred: 0, processed: 0 },
+  hasMore: false,
   sel: 0,
   open: new Set(), // expanded rows
   opened: new Set(), // rows routed back to their source this session: offer Done
@@ -185,7 +186,11 @@ async function loadLedger(ol, id) {
 
 function render() {
   const list = $("#list");
-  list.replaceChildren(...state.items.map(rowFor));
+  const rows = state.items.map(rowFor);
+  if (state.hasMore) {
+    rows.push(el("li", { class: "load-more" }, el("button", { disabled: state.loading, onclick: () => load(true) }, state.loading ? "Loading…" : "Load more")));
+  }
+  list.replaceChildren(...rows);
   for (const [k, v] of Object.entries(state.counts)) {
     const n = document.querySelector(`[data-count="${k}"]`);
     if (n) n.textContent = v ? String(v) : "";
@@ -266,17 +271,19 @@ function muteItem(it, scope) {
 }
 
 // ---- loading -----------------------------------------------------------------------------------
-async function load() {
+async function load(more = false) {
   const generation = ++state.loadGeneration;
   if (state.view === "accounts") return loadAccounts(generation);
   state.loading = true;
-  const q = new URLSearchParams({ view: state.view });
+  render();
+  const q = new URLSearchParams({ view: state.view, offset: String(more ? state.items.length : 0), limit: "100" });
   if ($("#source").value) q.set("source", $("#source").value);
   try {
     const data = await api(`items?${q}`);
     if (generation !== state.loadGeneration) return;
     const keep = state.items[state.sel]?.id;
-    state.items = data.items;
+    state.items = more ? [...state.items, ...data.items] : data.items;
+    state.hasMore = data.has_more;
     state.counts = data.counts;
     const at = state.items.findIndex((x) => x.id === keep);
     state.sel = at >= 0 ? at : Math.min(state.sel, Math.max(state.items.length - 1, 0));
@@ -462,6 +469,7 @@ const ROUTES = { "/": "open", "/deferred": "deferred", "/processed": "processed"
 function route() {
   state.view = ROUTES[location.pathname] || "open";
   state.items = [];
+  state.hasMore = false;
   state.open.clear();
   state.menu = null;
   state.sel = 0;

@@ -315,4 +315,8 @@ describe("htmlToText", () => {
     expect(htmlToText("<div>Hi <strong>there</strong><br>next &amp; last</div><ul><li>a</li><li>b</li></ul>")).toBe("Hi there\nnext & last\n- a\n- b");
     expect(htmlToText(`<p>${MENTION_OWNER} look</p><script>alert(1)</script>`)).toBe("@Owner look\nalert(1)");
   });
+
+  it("preserves invalid numeric entities and decodes valid code points", () => {
+    expect(htmlToText("bad &#999999999; &#x110000; &#xD800; ok &#128512;")).toBe("bad &#999999999; &#x110000; &#xD800; ok 😀");
+  });
 });

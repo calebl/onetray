@@ -458,6 +458,21 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT status FROM accounts").first())!.status).toBe("disconnected");
   });
 
+  it("preserves reauth when the poller has no grant", async () => {
+    await signIn();
+    await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.deleteAll());
+    await env.DB.prepare("UPDATE accounts SET status = 'reauth', status_detail = 'Account storage was upgraded; sign in again' WHERE id = ?").bind(ACCOUNT_ID).run();
+
+    const listed = (await (await call("/api/accounts")).json()) as { accounts: Array<Record<string, any>> };
+    expect(listed.accounts[0]).toMatchObject({ status: "reauth", status_detail: "Account storage was upgraded; sign in again" });
+    await worker.scheduled(createScheduledController(), env);
+
+    expect(await env.DB.prepare("SELECT status, status_detail FROM accounts").first()).toEqual({
+      status: "reauth",
+      status_detail: "Account storage was upgraded; sign in again",
+    });
+  });
+
   it("disconnecting during a read commits no items or replacement alarm", async () => {
     await signIn();
     bc.unreads = [note(4, { type: "Assignment", thread: 40 })];
@@ -503,6 +518,32 @@ describe("the tray API", () => {
     const source = (await (await call(`/api/items/${items[1]!.id}`)).json()) as { ledger: Array<{ event: string; via: string | null }> };
     expect(tray.ledger.at(-1)).toMatchObject({ event: "done", via: "tray" });
     expect(source.ledger.at(-1)).toMatchObject({ event: "done", via: "source" });
+  });
+
+  it("pages every list and keeps older Processed actions reachable", async () => {
+    bc.unreads = [note(1, { type: "Assignment", thread: 10 }), note(2, { type: "Assignment", thread: 20 }), note(3, { type: "Assignment", thread: 30 })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const firstOpen = (await (await call("/api/items?limit=2")).json()) as { items: Array<{ id: number }>; has_more: boolean };
+    const remaining = (await (await call("/api/items?limit=2&offset=2")).json()) as { items: Array<{ id: number }>; has_more: boolean };
+    expect(firstOpen.items).toHaveLength(2);
+    expect(firstOpen.has_more).toBe(true);
+    expect(remaining.items).toHaveLength(1);
+    expect(remaining.has_more).toBe(false);
+    expect(firstOpen.items.map((item) => item.id)).not.toContain(remaining.items[0]!.id);
+    const ids = [...firstOpen.items, ...remaining.items].map((item) => item.id);
+    expect(new Set(ids).size).toBe(3);
+    for (const id of ids) expect((await call(`/api/items/${id}/done`, { method: "POST", body: "{}" })).status).toBe(200);
+
+    const first = (await (await call("/api/items?view=processed&limit=2")).json()) as { items: Array<{ id: number }>; has_more: boolean };
+    const second = (await (await call("/api/items?view=processed&limit=2&offset=2")).json()) as { items: Array<{ id: number }>; has_more: boolean };
+    expect(first.items).toHaveLength(2);
+    expect(first.has_more).toBe(true);
+    expect(second.items).toHaveLength(1);
+    expect(second.has_more).toBe(false);
+    expect(first.items.map((item) => item.id)).not.toContain(second.items[0]!.id);
+    expect((await call(`/api/items/${second.items[0]!.id}`)).status).toBe(200);
+    expect((await call(`/api/items/${second.items[0]!.id}/undo`, { method: "POST", body: "{}" })).status).toBe(200);
   });
 
   it("runs Done, Defer, Drop, Mute and Undo over HTTP", async () => {

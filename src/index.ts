@@ -186,11 +186,15 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
   if (head === "items" && !idPart && method === "GET") {
     const view = (url.searchParams.get("view") ?? "open") as View;
     if (!VIEWS.includes(view)) return json({ error: "view must be open, deferred or processed" }, 400);
-    const [items, n] = await Promise.all([
-      listItems(env.DB, { view, source: url.searchParams.get("source") }),
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const limit = Number(url.searchParams.get("limit") ?? "100");
+    if (!Number.isInteger(offset) || offset < 0) return json({ error: "offset must be a non-negative integer" }, 400);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) return json({ error: "limit must be an integer from 1 to 200" }, 400);
+    const [page, n] = await Promise.all([
+      listItems(env.DB, { view, source: url.searchParams.get("source"), offset, limit: limit + 1 }),
       counts(env.DB),
     ]);
-    return json({ items, counts: n });
+    return json({ items: page.slice(0, limit), counts: n, offset, limit, has_more: page.length > limit });
   }
 
   if (head === "items" && idPart) {
@@ -224,7 +228,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
         const { hook_path: _secret, ...pub } = a;
         if (a.status === "disconnected") return { ...pub, poller: null };
         const poller = await pollerStub(env, a.id).status();
-        if (!poller.connected && !poller.pendingSignIn) {
+        if ((a.status === "ok" || a.status === "error") && !poller.connected && !poller.pendingSignIn) {
           await markDisconnected(env.DB, a.id);
           const reconciled = await getAccount(env.DB, a.id);
           if (!reconciled) return { ...pub, status: "disconnected", status_detail: null, poller };
@@ -323,7 +327,7 @@ export default {
       try {
         const stub = pollerStub(env, a.id);
         const status = await stub.status();
-        if (!status.connected && !status.pendingSignIn) {
+        if ((a.status === "ok" || a.status === "error") && !status.connected && !status.pendingSignIn) {
           await markDisconnected(env.DB, a.id);
           console.log(`cron: ${a.id}: missing grant reconciled as disconnected`);
         } else if (status.connected && a.status !== "reauth" && (await stub.ensureAlarm())) {
