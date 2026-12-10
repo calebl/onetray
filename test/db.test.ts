@@ -173,7 +173,7 @@ describe("verbs", () => {
     // Undo on the muted item ends the rule and reopens what it skipped.
     await undo(env.DB, a);
     expect(await ids("open")).toEqual(["a", "other-thread", "c", "b"]); // by the source's time, then arrival
-    expect((await itemLedger(env.DB, a)).map((l) => l.event)).toEqual(["received", "muted", "reopened", "unmuted"]);
+    expect((await itemLedger(env.DB, a)).map((l) => l.event)).toEqual(["received", "muted", "unmuted", "reopened"]);
     expect((await itemLedger(env.DB, await idOf("c"))).map((l) => [l.event, l.via])).toEqual([
       ["received", null],
       ["skipped", null],

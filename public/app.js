@@ -494,7 +494,7 @@ document.addEventListener("click", (e) => {
 });
 window.addEventListener("popstate", route);
 
-$("#source").addEventListener("change", load);
+$("#source").addEventListener("change", () => load());
 $("#help-btn").addEventListener("click", () => $("#help").showModal());
 
 // ---- keyboard ----------------------------------------------------------------------------------

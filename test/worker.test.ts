@@ -9,7 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pollerStub, type AccountPoller } from "../src/account";
 import { accountId } from "../src/db";
 import worker from "../src/index";
-import { base64url } from "../src/util";
 import { comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
@@ -20,12 +19,16 @@ let bc: FakeBasecamp;
 let keys: CryptoKeyPair;
 let jwk: JsonWebKey & { kid: string };
 
+function jwtBase64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 async function jwt(claims: Record<string, unknown>): Promise<string> {
-  const enc = (o: unknown) => base64url(new TextEncoder().encode(JSON.stringify(o)));
+  const enc = (o: unknown) => jwtBase64url(new TextEncoder().encode(JSON.stringify(o)));
   const head = enc({ alg: "RS256", kid: jwk.kid, typ: "JWT" });
   const body = enc({ iss: "https://team.example.com", aud: ["test-aud"], email: "owner@example.com", exp: Math.floor(Date.now() / 1000) + 600, ...claims });
   const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(`${head}.${body}`));
-  return `${head}.${body}.${base64url(new Uint8Array(sig))}`;
+  return `${head}.${body}.${jwtBase64url(new Uint8Array(sig))}`;
 }
 
 async function call(path: string, init: RequestInit & { claims?: Record<string, unknown>; anonymous?: boolean } = {}): Promise<Response> {
@@ -115,7 +118,7 @@ describe("the Access gate", () => {
     )) as CryptoKeyPair;
     const [h, b] = good.split(".");
     const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", other.privateKey, new TextEncoder().encode(`${h}.${b}`));
-    const forged = `${h}.${b}.${base64url(new Uint8Array(sig))}`;
+    const forged = `${h}.${b}.${jwtBase64url(new Uint8Array(sig))}`;
     const res = await SELF.fetch(`${ORIGIN}/api/me`, { headers: { "cf-access-jwt-assertion": forged } });
     expect(res.status).toBe(403);
   });

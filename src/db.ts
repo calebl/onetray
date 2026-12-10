@@ -389,10 +389,10 @@ export async function undo(db: D1Database, id: number, now = nowIso()): Promise<
   const skippedLast = `id IN (SELECT l.item_id FROM ledger l WHERE l.rule_id IN (${activeRules}) AND l.event = 'skipped'
     AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id))`;
   const res = await db.batch([
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'reopened', 'undo', ? FROM items WHERE ${eligible}`).bind(now, id, OWNER_ID),
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, at) SELECT ?, ?, 'unmuted', id, ? FROM rules WHERE id IN (${activeRules})`)
       .bind(OWNER_ID, id, now, OWNER_ID, id),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'reopened', 'undo', ? FROM items WHERE ${eligible}`).bind(now, id, OWNER_ID),
     db
       .prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE user_id = ? AND state = 'processed' AND outcome = 'skipped' AND ${skippedLast}`)
       .bind(OWNER_ID, OWNER_ID, id),
