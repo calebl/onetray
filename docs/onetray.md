@@ -106,7 +106,7 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 | Catch-up within Basecamp's current readings snapshot | each account's poller keeps its cursors and reads on its own alarm; a webhook only moves the alarm sooner, and the cron re-arms a lost alarm. Basecamp exposes at most 100 unread notifications plus the first page of reads here, so after a longer outage the owner may need to check Basecamp itself |
 | No duplicates | `items` is unique on `(account_id, external_key)`; a replayed read inserts nothing, and the poller is single-threaded per account |
 | Order | listed by the source's `created_at`, never by arrival |
-| Nothing fails silently | a failed read keeps every cursor, records the cause on the account (shown on the Accounts page, logged once per cause), and retries; a read that ran out of its request budget leaves the rest for the next read |
+| Nothing fails silently | if an account pass fails while reading a seat, that seat's previous cursor state remains while seats already saved in the same pass stay advanced; the poller records the cause on the account (shown on the Accounts page, logged once per cause) and retries. A read that ran out of its request budget leaves the rest for the next read |
 | Crash window | save, then advance: a read's items are written to D1 in one transaction before its cursors move in the poller's storage, so an eviction between the two replays the read and inserts nothing new. Disconnect stops future reads, but a D1 batch already committing may land once before the disconnect completes |
 
 ## Per-source identity check

@@ -391,7 +391,7 @@ export class AccountPoller extends DurableObject<Env> {
     return false;
   }
 
-  /** A failed read keeps every cursor; the cause is logged once, not every read. */
+  /** Record a pass failure without rolling back any seat state already saved; log each cause once. */
   private async fail(meta: Meta, status: string, cause: string, retryMs: number | null, revision: number): Promise<number | null> {
     if (!(await this.active(revision))) return null;
     if (meta.lastCause !== cause) console.log(`${meta.accountId}: read failed: ${cause}`);
