@@ -77,14 +77,18 @@ export class AccountPoller extends DurableObject<Env> {
     return JSON.parse(await unseal(this.env.TOKEN_KEY, sealed)) as Grant;
   }
 
-  private async saveGrant(token: BcToken, previousRefresh: string | null = null): Promise<Grant> {
-    const g: Grant = {
+  private newGrant(token: BcToken, previousRefresh: string | null = null): Grant {
+    return {
       access: token.access_token,
       refresh: token.refresh_token ?? previousRefresh,
       expiresAt: Date.now() + (token.expires_in ?? 14 * 24 * 3600) * 1000,
     };
-    await this.ctx.storage.put("grant", await seal(this.env.TOKEN_KEY, JSON.stringify(g)));
-    return g;
+  }
+
+  private async saveGrant(token: BcToken, previousRefresh: string | null = null): Promise<Grant> {
+    const grant = this.newGrant(token, previousRefresh);
+    await this.ctx.storage.put("grant", await seal(this.env.TOKEN_KEY, JSON.stringify(grant)));
+    return grant;
   }
 
   /** A new access token from the refresh token, with the Basecamp app the owner entered on the Accounts page. */
@@ -97,24 +101,29 @@ export class AccountPoller extends DurableObject<Env> {
   /** Store a fresh grant (sign-in or sign-in again) and read at once. Cursors of seats still in the grant are kept. */
   async signIn(input: ConnectInput): Promise<void> {
     if (input.seats.length > MAX_SEATS) throw new Error(`a Basecamp sign-in may contain at most ${MAX_SEATS} accounts`);
-    const old = await this.meta();
-    await this.saveGrant(input.token);
-    const meta: Meta = {
-      accountId: input.accountId,
-      identityId: input.identityId,
-      identityName: input.identityName,
-      identityEmail: input.identityEmail,
-      seats: input.seats,
-      checkedAt: Date.now(),
-      lastReadAt: old?.lastReadAt ?? null,
-      halted: null,
-      lastCause: null,
-      notes: [],
-      webhooks: old?.webhooks ?? {},
-      nextSeatIndex: old?.nextSeatIndex ?? 0,
-    };
-    await this.ctx.storage.put("meta", meta);
-    await this.ctx.storage.setAlarm(Date.now() + 500);
+    const grant = this.newGrant(input.token);
+    const sealedGrant = await seal(this.env.TOKEN_KEY, JSON.stringify(grant));
+    const now = Date.now();
+    await this.ctx.storage.transaction(async (storage) => {
+      const old = await storage.get<Meta>("meta");
+      const meta: Meta = {
+        accountId: input.accountId,
+        identityId: input.identityId,
+        identityName: input.identityName,
+        identityEmail: input.identityEmail,
+        seats: input.seats,
+        checkedAt: now,
+        lastReadAt: old?.lastReadAt ?? null,
+        halted: null,
+        lastCause: null,
+        notes: [],
+        webhooks: old?.webhooks ?? {},
+        nextSeatIndex: old?.nextSeatIndex ?? 0,
+      };
+      await storage.put("grant", sealedGrant);
+      await storage.put("meta", meta);
+      await storage.setAlarm(now + 500);
+    });
   }
 
   /** A webhook or the owner asked for a read now: move the alarm sooner, at most one read per 5 seconds. */

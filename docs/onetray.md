@@ -101,7 +101,7 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 
 | Guarantee | How |
 | --- | --- |
-| Catch-up: everything that arrived while onetray was down or a webhook was dropped reaches the tray once | each account's poller keeps its cursors and reads on its own alarm; a webhook only moves the alarm sooner, and the cron re-arms a lost alarm |
+| Catch-up within Basecamp's current readings snapshot | each account's poller keeps its cursors and reads on its own alarm; a webhook only moves the alarm sooner, and the cron re-arms a lost alarm. Basecamp exposes at most 100 unread notifications plus the first page of reads here, so after a longer outage the owner may need to check Basecamp itself |
 | No duplicates | `items` is unique on `(account_id, external_key)`; a replayed read inserts nothing, and the poller is single-threaded per account |
 | Order | listed by the source's `created_at`, never by arrival |
 | Nothing fails silently | a failed read keeps every cursor, records the cause on the account (shown on the Accounts page, logged once per cause), and retries; a read that ran out of its request budget leaves the rest for the next read |
@@ -133,7 +133,7 @@ cursor: when it last became unread (`unread_at`), else when it changed.
 - **First sight.** On the first read after signing in, read notifications are history: their
   cursors are seeded and nothing is listed. Unread notifications are listed. On later reads, a
   notification whose activity stamp is newer than the previous read is processed even if the
-  owner already read it in Basecamp, so downtime loses nothing.
+  owner already read it in Basecamp, provided it still appears in the bounded readings snapshot.
 - **Unchanged** notifications read nothing more.
 - **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
   Ping) runs one read of that thread, and every new comment or line becomes its own item. Each
@@ -168,8 +168,11 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   requests; notifications past that wait for the next read, 10 seconds later. The poller
   persists a round-robin seat resume point so a busy earlier seat cannot starve later seats.
   A 429 waits for `Retry-After`.
-- **No writes.** onetray does not mark notifications read in Basecamp in phase 1: the cursor,
-  never the read flag, decides what is new, so the owner reading in Basecamp loses nothing.
+- **Snapshot boundary.** Basecamp returns at most 100 unread notifications and the first page of
+  read notifications. onetray catches up from what remains in that snapshot; after a longer outage,
+  older activity may require checking Basecamp itself.
+- **No writes.** onetray does not mark notifications read in Basecamp in phase 1: within the
+  snapshot, the cursor rather than the read flag decides what is new.
 
 ### Webhooks
 
@@ -179,9 +182,12 @@ registers one per project the owner can add webhooks to, pointing at
 `/hooks/basecamp/<account id>/<random path segment>`. The screen repeats budget-bounded server
 calls automatically, skipping projects already registered or remembered as refused and showing
 progress, so the owner clicks once even when a grant has many projects. Projects that answer 403
-or 404 are reported as polling-only. A delivery to that path only wakes the account's
-poller (at most one read per 5 seconds); the payload is never read. Any other path answers 404.
-A missed webhook costs latency, never an item.
+or 404 are reported as polling-only. Registered and refused project results are cached rather than
+revalidated in phase 1, so a webhook deleted or disabled in Basecamp is not recreated by another
+registration click. Disconnecting and connecting again clears that cache; the owner can then run
+registration again. A delivery to the hook path only wakes the account's poller (at most one read
+per 5 seconds); the payload is never read. Any other path answers 404. A missed or stale webhook
+costs latency, never an item, because polling remains the source of truth.
 
 ## Storage
 
@@ -202,7 +208,8 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 - `settings` (`migrations/0002_settings.sql`): what the owner enters on the Accounts page, per
   user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
-  (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` enforces user-scoped account ids;
+  (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` preserves existing rows while
+  changing account ids to the user-scoped form and marks those accounts for sign-in again;
   `0005_item_text_provenance.sql` records whether stored item text is an excerpt.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed

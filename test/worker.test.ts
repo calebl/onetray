@@ -182,6 +182,29 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
   });
 
+  it("cleans up a failed first connection without storing an account", async () => {
+    await setUp();
+    const start = await call("/oauth/basecamp/start");
+    const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
+    const failedStub = {
+      signIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
+      disconnect: vi.fn(async () => {}),
+    };
+    const failingEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "ACCOUNT") return { idFromName: () => ({}), get: () => failedStub };
+        return Reflect.get(target, property);
+      },
+    });
+    const request = new Request(`${ORIGIN}/oauth/basecamp/callback?code=first&state=${oauthState}`, {
+      headers: { "cf-access-jwt-assertion": await jwt({}) },
+    });
+    const back = await worker.fetch(request, failingEnv);
+    expect(back.status).toBe(502);
+    expect(failedStub.disconnect).toHaveBeenCalledOnce();
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
+  });
+
   it("refuses a stale or reused sign-in state", async () => {
     await setUp();
     const start = await call("/oauth/basecamp/start");
@@ -189,6 +212,37 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await call(`/oauth/basecamp/callback?code=abc&state=${state}`)).status).toBe(302);
     expect((await call(`/oauth/basecamp/callback?code=abc&state=${state}`)).status).toBe(400);
     expect((await call(`/oauth/basecamp/callback?code=abc&state=forged`)).status).toBe(400);
+  });
+
+  it("a failed replacement sign-in leaves the working connection intact", async () => {
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const beforeAccount = await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first();
+    const beforeGrant = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get<string>("grant"));
+    const beforeMeta = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("meta"));
+
+    const start = await call("/oauth/basecamp/start");
+    const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
+    bc.accounts = [{ ...bc.accounts[0]!, name: "Replacement account" }];
+    const failedStub = {
+      signIn: vi.fn(async () => { throw new Error("storage unavailable"); }),
+      disconnect: vi.fn(async () => {}),
+    };
+    const failingEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "ACCOUNT") return { idFromName: () => ({}), get: () => failedStub };
+        return Reflect.get(target, property);
+      },
+    });
+    const request = new Request(`${ORIGIN}/oauth/basecamp/callback?code=replacement&state=${oauthState}`, {
+      headers: { "cf-access-jwt-assertion": await jwt({}) },
+    });
+    const back = await worker.fetch(request, failingEnv);
+    expect(back.status).toBe(502);
+    expect(failedStub.disconnect).not.toHaveBeenCalled();
+    expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
+    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("grant"))).toBe(beforeGrant);
+    expect(await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get("meta"))).toEqual(beforeMeta);
   });
 
   it("stops reading when the Launchpad identity email changes", async () => {

@@ -116,23 +116,26 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
     const id = accountId("basecamp", identityId);
     const identityName = [auth.identity.first_name, auth.identity.last_name].filter(Boolean).join(" ") || null;
     await ensureOwner(env.DB, ownerEmail);
-    await upsertAccount(env.DB, {
-      id,
-      source: "basecamp",
-      identityId,
-      identityName,
-      identityEmail: email,
-      label: seats.map((s) => s.name).join(", "),
-      hookPath: randomToken(),
-    });
+    const existing = await getAccount(env.DB, id);
     const stub = pollerStub(env, id);
     try {
       await stub.signIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats });
+      await upsertAccount(env.DB, {
+        id,
+        source: "basecamp",
+        identityId,
+        identityName,
+        identityEmail: email,
+        label: seats.map((s) => s.name).join(", "),
+        hookPath: randomToken(),
+      });
     } catch (e) {
-      try {
-        await stub.disconnect();
-      } catch {}
-      await markDisconnected(env.DB, id);
+      if (!existing) {
+        try {
+          await stub.disconnect();
+        } catch {}
+        await markDisconnected(env.DB, id);
+      }
       throw e;
     }
     return Response.redirect(`${env.PUBLIC_URL.replace(/\/+$/, "")}/accounts?connected=${encodeURIComponent(id)}`, 302);
