@@ -17,10 +17,39 @@ holds a company-level token, and it never reads or posts for anyone else.
 - Every read first checks that the grant still resolves to the person who connected it (the
   identity check below). A grant that resolves to anyone else makes that account do nothing:
   no read, no item, no write, and a "sign in again" status on the Accounts page.
-- An agent's seat (an email listed in `AGENT_EMAILS`, such as firstmate's Basecamp person) can
-  never be connected. Items written by an agent seat are labelled "your agent".
+- An agent's seat (an email the owner lists under "Agent seats" on the Accounts page, such as
+  firstmate's Basecamp person) can never be connected. Items written by an agent seat are
+  labelled "your agent".
 - Tokens are sealed with AES-GCM under `TOKEN_KEY` and stored only in the account's own Durable
   Object. They never reach D1, logs, the screen or the API; status says "connected" or not.
+- Each platform's OAuth app (client ID and secret) is entered by the owner on the Accounts page;
+  the secret is sealed under `TOKEN_KEY` before it reaches D1 and is never returned by the API.
+
+## Setup without environment variables
+
+The owner authenticates everything from the web app. Connecting a source never needs a Worker
+secret, an environment variable or a deploy:
+
+1. The only step outside onetray is one the platform makes unavoidable: registering an OAuth app
+   with the platform. For Basecamp that is <https://launchpad.37signals.com/integrations> with the
+   redirect URI `https://onetray.app/oauth/basecamp/callback` (the Accounts page shows it).
+2. On the Accounts page the owner pastes the app's client ID and secret (stored in D1's
+   `settings`, the secret sealed), and optionally the agent seats' emails.
+3. "Connect Basecamp" runs the OAuth sign-in. Until step 2 is done the button is disabled and
+   `/oauth/basecamp/start` answers 409.
+
+The Worker's own infrastructure secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY`) are set once at
+deploy by whoever deploys; the owner never touches them. Replacing an app on the Accounts page
+takes effect at the next sign-in and the next token refresh.
+
+**Later, for other users.** A hosted onetray for more people would ship one registered Basecamp
+app, entered once by the operator, so each user only clicks Connect. The pieces are already
+shaped for it: the redirect URI is the same for every user; the app is resolved in one place,
+`basecampApp()` in `src/settings.ts`, which the sign-in, the callback and every token refresh
+call; and settings rows are keyed by `user_id`. The change then is an operator-level app (one
+settings row outside any user, or an operator secret) that `basecampApp()` falls back to when a
+user has entered none, with the Accounts page hiding the app form when the operator's app
+exists. No multi-user work is in this version.
 - In phase 1 onetray writes nothing to Basecamp, with one exception the owner must ask for
   explicitly: registering per-project wake webhooks (see "Webhooks").
 
@@ -34,7 +63,7 @@ chat line a notification pointed at. Every item carries:
 | `source` | `basecamp` (later `github`, `gmail`, `slack`): shown as a mark on the row |
 | `account_id`, `account_label` | the connected sign-in, and the account it arrived on (a Basecamp account name) |
 | `kind`, `kind_label` | what happened, in words: `mention` "mentioned you", `comment` "commented", `chat` "wrote in chat", `ping` "wrote in a Ping", `assignment` "assigned you", `completion` "completed", `checkin` "asked you (check-in)", and the notification kinds below |
-| `author_*` | who: id, name, email, and `author_role`: `agent` (an `AGENT_EMAILS` seat), `client` (the source says they are outside the team), `team`, or `unknown` |
+| `author_*` | who: id, name, email, and `author_role`: `agent` (a listed agent seat), `client` (the source says they are outside the team), `team`, or `unknown` |
 | `title`, `text` | one line, and the full text as fetched, rendered as text and never as HTML |
 | `url` | the deep link back to where it lives |
 | `container_id`, `container_name` | the project (later a repo, a channel, a mail label) |
@@ -161,6 +190,8 @@ D1 (`migrations/0001_init.sql`):
   participants as `(source, id, name, email)`), `mail_ids` (for email's `Message-ID` chains),
   `identities` (the owner's map of one human across sources), `groups`, and `items.group_id`.
 - `oauth_states`: one row per sign-in started, consumed by its callback within 10 minutes.
+- `settings` (`migrations/0002_settings.sql`): what the owner enters on the Accounts page, per
+  user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
 
 The poller's Durable Object storage (one per sign-in, named by the account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification

@@ -15,7 +15,7 @@ import type { BcToken } from "./basecamp/types";
 import { seal, unseal } from "./crypto";
 import { insertItems, setAccountStatus } from "./db";
 import type { Env } from "./env";
-import { csv } from "./util";
+import { agentEmails, basecampApp } from "./settings";
 
 export const POLL_MS = 30_000;
 const RETRY_MS = 60_000;
@@ -82,6 +82,13 @@ export class AccountPoller extends DurableObject<Env> {
     };
     await this.ctx.storage.put("grant", await seal(this.env.TOKEN_KEY, JSON.stringify(g)));
     return g;
+  }
+
+  /** A new access token from the refresh token, with the Basecamp app the owner entered on the Accounts page. */
+  private async refresh(grant: Grant): Promise<Grant> {
+    const app = await basecampApp(this.env);
+    if (!app) throw new Error("the Basecamp app is not set up on the Accounts page");
+    return this.saveGrant(await refreshToken(this.env, app, grant.refresh!), grant.refresh);
   }
 
   /** Store a fresh grant (sign-in or sign-in again) and read at once. Cursors of seats still in the grant are kept. */
@@ -165,7 +172,7 @@ export class AccountPoller extends DurableObject<Env> {
     }
     try {
       if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) {
-        grant = await this.saveGrant(await refreshToken(this.env, grant.refresh), grant.refresh);
+        grant = await this.refresh(grant);
         meta.checkedAt = 0; // a new token: check who it is now
       }
       const api = new BasecampApi(grant.access, this.env.USER_AGENT, READ_BUDGET);
@@ -179,6 +186,7 @@ export class AccountPoller extends DurableObject<Env> {
       }
       const notes: string[] = [];
       let pending = 0;
+      const agents = await agentEmails(this.env);
       for (const seat of meta.seats) {
         const me = await api.profile(seat.href); // the per-read identity check, per Basecamp account
         if (me.id !== seat.personId) {
@@ -186,7 +194,7 @@ export class AccountPoller extends DurableObject<Env> {
         }
         const key = `seat:${seat.accountId}`;
         const state = (await this.ctx.storage.get<SeatState>(key)) ?? {};
-        const res = await readSeat(api, seat, state, { agentEmails: csv(this.env.AGENT_EMAILS) });
+        const res = await readSeat(api, seat, state, { agentEmails: agents });
         const ins = await insertItems(db, id, "basecamp", res.items); // save first ...
         await this.ctx.storage.put(key, res.state); // ... then advance
         pending += res.pending;
@@ -204,7 +212,7 @@ export class AccountPoller extends DurableObject<Env> {
       if (e instanceof BasecampError && e.status === 401) {
         if (grant.refresh && !meta.lastCause?.startsWith("401")) {
           try {
-            await this.saveGrant(await refreshToken(this.env, grant.refresh), grant.refresh);
+            await this.refresh(grant);
             meta.checkedAt = 0;
             return this.fail(meta, "error", "401: token refreshed, reading again", 2000);
           } catch {

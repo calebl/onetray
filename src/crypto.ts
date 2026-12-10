@@ -1,4 +1,4 @@
-/** AES-GCM sealing of stored tokens under the TOKEN_KEY Worker secret. */
+/** AES-GCM sealing of stored tokens and OAuth app secrets under the TOKEN_KEY Worker secret. */
 import { base64url, fromBase64 } from "./util";
 
 async function key(secret: string | undefined): Promise<CryptoKey> {

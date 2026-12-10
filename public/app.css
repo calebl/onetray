@@ -100,7 +100,8 @@ body {
 .dot { position: absolute; top: 3px; right: 1px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
 .bar-tools { display: flex; gap: 8px; margin-top: 8px; }
 .bar-tools[hidden] { display: none; }
-select, input[type="search"], input[type="datetime-local"], input[type="text"] {
+a { color: var(--accent); }
+select, input[type="search"], input[type="datetime-local"], input[type="text"], input[type="password"] {
   font: inherit;
   font-size: 16px; /* 16px keeps iOS from zooming on focus */
   color: var(--ink);
@@ -195,6 +196,14 @@ main {
 .status.ok { color: var(--ok); }
 .status.reauth, .status.error { color: var(--warn); }
 .meta { color: var(--muted); font-size: 13px; margin: 4px 0 10px; overflow-wrap: anywhere; }
+.setup { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.setup input { flex: 1 1 14rem; }
+.setup .meta { flex-basis: 100%; color: var(--warn); margin: 0; }
+.steps { padding-left: 20px; }
+.steps li { margin-bottom: 4px; }
+code { font-family: ui-monospace, monospace; font-size: 13px; overflow-wrap: anywhere; }
+details summary { cursor: pointer; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
 .checks { list-style: none; padding: 0; margin: 0; font-size: 14px; }
 .checks li::before { content: "✗ "; color: var(--warn); }
 .checks li.yes::before { content: "✓ "; color: var(--ok); }

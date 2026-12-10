@@ -34,7 +34,19 @@ async function call(path: string, init: RequestInit & { claims?: Record<string, 
   return SELF.fetch(`${ORIGIN}${path}`, { ...init, headers, redirect: "manual" });
 }
 
+const CLIENT_ID = "test-client-id";
+const CLIENT_SECRET = "test-client-secret-0123456789";
+
+/** The owner's one-time setup, done in the app: the Basecamp app's credentials and the agent seats. */
+async function setUp(): Promise<void> {
+  const app = await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET }) });
+  expect(app.status).toBe(200);
+  const agents = await call("/api/settings/agents", { method: "POST", body: JSON.stringify({ emails: "Agent@Example.com" }) });
+  expect(agents.status).toBe(200);
+}
+
 async function signIn(): Promise<void> {
+  await setUp();
   const start = await call("/oauth/basecamp/start");
   expect(start.status).toBe(302);
   const to = new URL(start.headers.get("location")!);
@@ -108,7 +120,8 @@ describe("Basecamp sign-in and the poller", () => {
     bc.setComments(20, [comment(21, { parent: 20, content: "<p>Can you review?</p>" })]);
     await signIn();
     expect(bc.tokenCalls[0]!.get("grant_type")).toBe("authorization_code");
-    expect(bc.tokenCalls[0]!.get("client_secret")).toBe("test-secret");
+    expect(bc.tokenCalls[0]!.get("client_id")).toBe(CLIENT_ID);
+    expect(bc.tokenCalls[0]!.get("client_secret")).toBe(CLIENT_SECRET);
     expect(await runDurableObjectAlarm(stub())).toBe(true);
 
     const res = await call("/api/items?view=open");
@@ -137,6 +150,7 @@ describe("Basecamp sign-in and the poller", () => {
 
   it("refuses to connect an agent's seat", async () => {
     bc.identity = { ...IDENTITY, email_address: "agent@example.com" };
+    await setUp();
     const start = await call("/oauth/basecamp/start");
     const state = new URL(start.headers.get("location")!).searchParams.get("state");
     const back = await call(`/oauth/basecamp/callback?code=abc&state=${state}`);
@@ -146,6 +160,7 @@ describe("Basecamp sign-in and the poller", () => {
   });
 
   it("refuses a stale or reused sign-in state", async () => {
+    await setUp();
     const start = await call("/oauth/basecamp/start");
     const state = new URL(start.headers.get("location")!).searchParams.get("state");
     expect((await call(`/oauth/basecamp/callback?code=abc&state=${state}`)).status).toBe(302);
@@ -240,18 +255,77 @@ describe("the tray API", () => {
   });
 
   it("reports configuration presence only, never a value", async () => {
+    const before = (await (await call("/api/doctor")).json()) as { config: Record<string, unknown> };
+    expect(before.config).toMatchObject({ basecamp_app: false, agent_emails: 0 });
+    await setUp();
     const res = await call("/api/doctor");
     const text = await res.text();
     expect(JSON.parse(text).config).toEqual({
       access: true,
       owner_email: true,
       token_key: true,
-      basecamp_client_id: true,
-      basecamp_client_secret: true,
+      basecamp_app: true,
       agent_emails: 1,
     });
-    expect(text).not.toContain("test-secret");
+    expect(text).not.toContain(CLIENT_SECRET);
     expect(text).not.toContain(env.TOKEN_KEY!);
+  });
+});
+
+describe("in-app setup", () => {
+  it("connecting Basecamp needs the app entered on the Accounts page first", async () => {
+    const res = await call("/oauth/basecamp/start");
+    expect(res.status).toBe(409);
+    expect(await res.text()).toContain("Accounts page");
+  });
+
+  it("stores the client secret sealed and never returns it", async () => {
+    await setUp();
+    const settings = (await (await call("/api/settings")).json()) as Record<string, any>;
+    expect(settings).toEqual({
+      basecamp: { configured: true, client_id: CLIENT_ID, updated_at: expect.any(String) },
+      agent_emails: ["agent@example.com"],
+      basecamp_redirect_uri: "https://onetray.app/oauth/basecamp/callback",
+    });
+    expect(JSON.stringify(settings)).not.toContain(CLIENT_SECRET);
+    const rows = await env.DB.prepare("SELECT key, value, sealed FROM settings ORDER BY key").all<{ key: string; value: string; sealed: number }>();
+    const secret = rows.results.find((r) => r.key === "basecamp.client_secret")!;
+    expect(secret.sealed).toBe(1);
+    expect(secret.value).toMatch(/^v1\./);
+    expect(JSON.stringify(rows.results)).not.toContain(CLIENT_SECRET);
+  });
+
+  it("replacing the app takes effect at the next sign-in and refresh", async () => {
+    await signIn();
+    const other = "another-client-secret-9876543210";
+    await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: "second-client-id", client_secret: other }) });
+    const realFetch = bc.fetch; // Basecamp refuses the current token, so the next read refreshes it
+    bc.fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.headers.get("authorization") === "Bearer access-1") return new Response("expired", { status: 401 });
+      return realFetch(input, init);
+    };
+    await runDurableObjectAlarm(stub());
+    expect(bc.tokenCalls.at(-1)!.get("grant_type")).toBe("refresh_token");
+    expect(bc.tokenCalls.at(-1)!.get("client_id")).toBe("second-client-id");
+    expect(bc.tokenCalls.at(-1)!.get("client_secret")).toBe(other);
+  });
+
+  it("refuses malformed values, and the owner's own email as an agent seat", async () => {
+    const bad = await call("/api/settings/basecamp", { method: "POST", body: JSON.stringify({ client_id: "x", client_secret: "y" }) });
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toContain("client ID");
+    expect((await call("/api/settings/agents", { method: "POST", body: JSON.stringify({ emails: "not-an-email" }) })).status).toBe(400);
+    expect((await call("/api/settings/agents", { method: "POST", body: JSON.stringify({ emails: "owner@example.com" }) })).status).toBe(400);
+    expect((await call("/api/settings/agents", { method: "POST", body: JSON.stringify({ emails: "" }) })).status).toBe(200);
+    expect((await call("/api/settings", { anonymous: true })).status).toBe(403);
+  });
+
+  it("an agent seat set in the app labels its items", async () => {
+    bc.unreads = [note(1, { type: "Assignment", thread: 10, who: { id: 4004, name: "firstmate", email_address: "agent@example.com" } })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    expect((await env.DB.prepare("SELECT author_role FROM items").first())!.author_role).toBe("agent");
   });
 });
 

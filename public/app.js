@@ -275,10 +275,63 @@ async function checkAccounts() {
   }
 }
 
+let settingsCache = null;
+
+/** The Basecamp app the owner registers once at Launchpad, entered here: no environment variables, no deploy. */
+async function basecampSetup() {
+  const s = settingsCache;
+  const id = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "Client ID", placeholder: "Client ID", value: s.basecamp.client_id || "" });
+  const secret = el("input", { type: "password", autocomplete: "off", "aria-label": "Client secret", placeholder: s.basecamp.configured ? "Client secret (saved; paste to replace)" : "Client secret" });
+  const msg = el("div", { class: "meta" });
+  const form = el("form", { class: "setup", onsubmit: async (e) => {
+    e.preventDefault();
+    try {
+      await api("settings/basecamp", { client_id: id.value, client_secret: secret.value });
+      loadAccounts();
+    } catch (err) {
+      msg.textContent = err.message;
+    }
+  } }, id, secret, el("button", { type: "submit", class: s.basecamp.configured ? "" : "primary" }, s.basecamp.configured ? "Replace" : "Save"), msg);
+  const redirect = el("code", {}, s.basecamp_redirect_uri);
+  const steps = el("ol", { class: "meta steps" },
+    el("li", {}, "At ", el("a", { href: "https://launchpad.37signals.com/integrations", target: "_blank", rel: "noopener" }, "launchpad.37signals.com/integrations"),
+      ", signed in to Basecamp as yourself, register an app: name onetray, website https://onetray.app, redirect URI ", redirect, "."),
+    el("li", {}, "Paste its client ID and secret here. The secret is sealed before it is stored and never shown again."),
+    el("li", {}, "Connect Basecamp and approve as yourself."),
+  );
+  const connect = s.basecamp.configured
+    ? el("a", { href: "/oauth/basecamp/start", class: "btn primary" }, "Connect Basecamp")
+    : el("button", { disabled: true, title: "Enter the Basecamp app first" }, "Connect Basecamp");
+  return el("div", { class: "card" },
+    el("h3", {}, "Basecamp"),
+    s.basecamp.configured ? el("div", { class: "meta" }, `App entered (client ID ${s.basecamp.client_id}).`) : steps,
+    s.basecamp.configured ? el("details", {}, el("summary", { class: "meta" }, "Replace the app"), form) : form,
+    el("div", { class: "actions" }, connect),
+  );
+}
+
+function agentSeats(s) {
+  const input = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "Agent seat emails", placeholder: "firstmate@…, another-agent@…", value: s.agent_emails.join(", ") });
+  const msg = el("div", { class: "meta" });
+  return el("div", { class: "card" },
+    el("div", { class: "meta" }, "Basecamp emails of your agents' seats, comma-separated: their items show \"your agent\", and they can never be connected here."),
+    el("form", { class: "setup", onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        await api("settings/agents", { emails: input.value });
+        loadAccounts();
+      } catch (err) {
+        msg.textContent = err.message;
+      }
+    } }, input, el("button", { type: "submit" }, "Save"), msg),
+  );
+}
+
 async function loadAccounts() {
   const box = $("#accounts");
   try {
-    const [{ accounts }, doctor] = await Promise.all([api("accounts"), api("doctor")]);
+    const [{ accounts }, doctor, settings] = await Promise.all([api("accounts"), api("doctor"), api("settings")]);
+    settingsCache = settings;
     const cards = accounts.map((a) => {
       const p = a.poller || {};
       const label = { ok: "Reading", reauth: "Sign in again", error: "Read failing", disconnected: "Disconnected" }[a.status] || a.status;
@@ -314,14 +367,16 @@ async function loadAccounts() {
     const c = doctor.config;
     const checks = [
       [c.access && c.owner_email, "Cloudflare Access verifies the owner"],
-      [c.token_key, "Token key set (tokens are sealed at rest)"],
-      [c.basecamp_client_id && c.basecamp_client_secret, "Basecamp OAuth app configured"],
-      [c.agent_emails > 0, `Agent seats named (${c.agent_emails}): labelled "your agent", never connectable`],
+      [c.token_key, "Token key set (tokens and app secrets are sealed at rest)"],
+      [c.basecamp_app, "Basecamp app entered"],
+      [c.agent_emails > 0, `Agent seats named (${c.agent_emails}; optional): labelled "your agent", never connectable`],
     ];
     box.replaceChildren(
       el("h2", {}, "Accounts"),
       ...cards,
-      el("div", { class: "actions" }, el("a", { href: "/oauth/basecamp/start", class: "btn primary" }, "Connect Basecamp")),
+      await basecampSetup(),
+      el("h2", {}, "Agent seats"),
+      agentSeats(settingsCache),
       el("h2", {}, "Status"),
       el("ul", { class: "checks" }, checks.map(([ok, text]) => el("li", { class: ok ? "yes" : "" }, text))),
       el("p", { class: "meta" }, `Items: ${doctor.counts.open} open, ${doctor.counts.deferred} deferred, ${doctor.counts.processed} processed.`),

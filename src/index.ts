@@ -7,7 +7,7 @@
 import { pollerStub } from "./account";
 import { viewer } from "./access";
 import { BasecampApi, BasecampError } from "./basecamp/api";
-import { authorizeUrl, exchangeCode } from "./basecamp/oauth";
+import { authorizeUrl, exchangeCode, redirectUri } from "./basecamp/oauth";
 import type { Seat } from "./basecamp/reader";
 import {
   counts,
@@ -33,7 +33,8 @@ import {
   type View,
 } from "./db";
 import type { Env } from "./env";
-import { csv, json, randomToken, sameSecret } from "./util";
+import { agentEmails, basecampApp, publicSettings, saveAgentEmails, saveBasecampApp, SettingsError } from "./settings";
+import { json, randomToken, sameSecret } from "./util";
 
 export { AccountPoller } from "./account";
 
@@ -61,13 +62,14 @@ async function hooks(request: Request, env: Env, parts: string[]): Promise<Respo
   return new Response(null, { status: 204 });
 }
 
+const NOT_SET_UP = ["Basecamp sign-in is not set up yet", "Enter your Basecamp app's client ID and secret on the Accounts page first."] as const;
+
 async function startBasecamp(env: Env): Promise<Response> {
-  if (!env.BASECAMP_CLIENT_ID || !env.BASECAMP_CLIENT_SECRET || !env.TOKEN_KEY) {
-    return page("Basecamp sign-in is not set up yet", "The Basecamp OAuth app (BASECAMP_CLIENT_ID, BASECAMP_CLIENT_SECRET) or TOKEN_KEY is missing. See docs/deploy.md.", 503);
-  }
+  const app = env.TOKEN_KEY ? await basecampApp(env) : null;
+  if (!app) return page(...NOT_SET_UP, 409);
   const state = randomToken();
   await newOAuthState(env.DB, "basecamp", state);
-  return Response.redirect(authorizeUrl(env, state), 302);
+  return Response.redirect(authorizeUrl(env, app, state), 302);
 }
 
 async function basecampCallback(request: Request, env: Env, ownerEmail: string): Promise<Response> {
@@ -78,9 +80,11 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
   if (!state || !code || !(await takeOAuthState(env.DB, "basecamp", state))) {
     return page("Sign-in expired", "That sign-in link is stale or was already used. Start again from Accounts.", 400);
   }
+  const app = await basecampApp(env);
+  if (!app) return page(...NOT_SET_UP, 409);
   let token;
   try {
-    token = await exchangeCode(env, code);
+    token = await exchangeCode(env, app, code);
   } catch (e) {
     return page("Basecamp sign-in failed", (e as Error).message, 502);
   }
@@ -88,10 +92,10 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
   try {
     const auth = await api.authorization();
     const email = auth.identity?.email_address?.toLowerCase() ?? null;
-    if (email && csv(env.AGENT_EMAILS).includes(email)) {
+    if (email && (await agentEmails(env)).includes(email)) {
       return page(
         "That is an agent's seat",
-        `${email} is listed in AGENT_EMAILS. onetray holds only the owner's own sign-ins; sign out of that Basecamp identity and connect your own.`,
+        `${email} is listed as an agent seat on the Accounts page. onetray holds only the owner's own sign-ins; sign out of that Basecamp identity and connect your own.`,
         403,
       );
     }
@@ -212,16 +216,31 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
 
   if (head === "rules" && method === "GET") return json({ rules: await listRules(env.DB) });
 
+  // In-app setup: the owner enters each platform's OAuth app here, never as a Worker secret.
+  if (head === "settings" && !idPart && method === "GET") {
+    return json({ ...(await publicSettings(env)), basecamp_redirect_uri: redirectUri(env) });
+  }
+  if (head === "settings" && idPart === "basecamp" && method === "POST") {
+    if (!env.TOKEN_KEY) return json({ error: "TOKEN_KEY is not set on the Worker" }, 503);
+    const b = await body(request);
+    await saveBasecampApp(env, email, String(b.client_id ?? ""), String(b.client_secret ?? ""));
+    return json({ ok: true, ...(await publicSettings(env)) });
+  }
+  if (head === "settings" && idPart === "agents" && method === "POST") {
+    const b = await body(request);
+    return json({ ok: true, agent_emails: await saveAgentEmails(env, email, String(b.emails ?? "")) });
+  }
+
   if (head === "doctor" && method === "GET") {
     const accounts = await listAccounts(env.DB);
+    const settings = await publicSettings(env);
     return json({
       config: {
         access: !!(env.ACCESS_AUD && env.ACCESS_TEAM_DOMAIN),
         owner_email: !!env.OWNER_EMAIL,
         token_key: !!env.TOKEN_KEY,
-        basecamp_client_id: !!env.BASECAMP_CLIENT_ID,
-        basecamp_client_secret: !!env.BASECAMP_CLIENT_SECRET,
-        agent_emails: csv(env.AGENT_EMAILS).length,
+        basecamp_app: settings.basecamp.configured,
+        agent_emails: settings.agent_emails.length,
       },
       accounts: accounts.map((a) => ({ id: a.id, label: a.label, status: a.status, last_ok_at: a.last_ok_at, detail: a.status_detail })),
       counts: await counts(env.DB),
@@ -248,6 +267,7 @@ export default {
       return env.ASSETS.fetch(request);
     } catch (e) {
       if (e instanceof VerbError) return json({ error: e.message }, e.status);
+      if (e instanceof SettingsError) return json({ error: e.message }, 400);
       console.log(`${request.method} ${url.pathname}: ${(e as Error).message}`);
       return json({ error: "internal error" }, 500);
     }

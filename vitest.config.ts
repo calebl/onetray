@@ -15,9 +15,6 @@ export default defineConfig(async () => {
             OWNER_EMAIL: "owner@example.com",
             ACCESS_AUD: "test-aud",
             ACCESS_TEAM_DOMAIN: "team.example.com",
-            AGENT_EMAILS: "agent@example.com",
-            BASECAMP_CLIENT_ID: "test-client",
-            BASECAMP_CLIENT_SECRET: "test-secret",
             // A fixed test key (base64 of 32 bytes); production uses a Worker secret.
             TOKEN_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
           },

@@ -12,18 +12,20 @@ onetray runs as one Cloudflare Worker named `onetray` on the `onetray.app` custo
 | Access application | `onetray` on `onetray.app`: allow only the owner's email; session 168 hours |
 | Access application | `onetray webhooks (bypass)` on `onetray.app/hooks`: Bypass for everyone (webhook senders cannot sign in; the Worker checks each path itself) |
 
-Worker secrets (`wrangler secret list` shows names only):
+Infrastructure secrets, set once by whoever deploys (`wrangler secret list` shows names only).
+The owner never sets these:
 
 | Secret | What |
 | --- | --- |
 | `OWNER_EMAIL` | the one email the Worker accepts from Access (must match the Access policy) |
 | `ACCESS_AUD` | the `onetray` Access application's audience tag |
-| `TOKEN_KEY` | base64 of 32 random bytes; seals every stored token. Losing it only means signing in again. |
-| `BASECAMP_CLIENT_ID`, `BASECAMP_CLIENT_SECRET` | the Basecamp OAuth app (registered by the owner) |
-| `AGENT_EMAILS` (optional) | comma-separated agent seat emails: labelled "your agent", refused at sign-in |
+| `TOKEN_KEY` | base64 of 32 random bytes; seals every stored token and the OAuth app secrets entered in the app. Losing it means signing in again and re-entering the app on the Accounts page. |
 
 Unset, the Worker fails closed: without `OWNER_EMAIL` or `ACCESS_AUD` every signed-in path
-answers 403; without the Basecamp app, "Connect Basecamp" says it is not set up.
+answers 403.
+
+Platform OAuth apps and agent seats are **not** Worker secrets: the owner enters them on the
+Accounts page (see [onetray.md](onetray.md), "Setup without environment variables").
 
 ## Commands
 
@@ -38,17 +40,9 @@ CLOUDFLARE_API_TOKEN="$(OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-acc
   npx wrangler deploy
 ```
 
-Setting a secret from the vault (the value goes from `op` straight to Wrangler; substitute the
-vault item and field that hold it):
-
-```sh
-OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-account-token)" op read 'op://Mate/<item>/<field>' |
-  CLOUDFLARE_API_TOKEN="$(OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/op/service-account-token)" op read 'op://Mate/dash.cloudflare.com API Token/credential')" \
-  npx wrangler secret put BASECAMP_CLIENT_ID
-```
-
 ## The Basecamp OAuth app (owner, once)
 
+Basecamp requires an OAuth app; nothing else about connecting it happens outside onetray.
 Register at <https://launchpad.37signals.com/integrations> while signed in to Basecamp as
 yourself:
 
@@ -57,9 +51,9 @@ yourself:
 - Redirect URI: `https://onetray.app/oauth/basecamp/callback`
 - Products: Basecamp
 
-Keep the client id and secret in the 1Password "Mate" vault, then set them as the two Worker
-secrets above. Then open <https://onetray.app/accounts>, choose "Connect Basecamp", and sign in
-to Basecamp as yourself (never as an agent's seat).
+Then open <https://onetray.app/accounts>, paste the client ID and secret into "Basecamp", save,
+and choose "Connect Basecamp", signing in to Basecamp as yourself (never as an agent's seat).
+Keeping a copy of the client secret in the 1Password "Mate" vault is optional.
 
 ## Local development
 
