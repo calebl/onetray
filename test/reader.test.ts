@@ -286,6 +286,15 @@ describe("limits and edges", () => {
     expect(r.items).toEqual([]);
   });
 
+  it("bubble-up readings are ignored without fetching their threads", async () => {
+    bc.unreads = [note(4, { section: "bubbles", thread: 40, anchor: 41 })];
+    bc.setComments(40, [comment(41, { parent: 40 })]);
+    const r = await read();
+    expect(r.items).toEqual([]);
+    expect(threadCalls()).toEqual([]);
+    expect(state.readings).toEqual({ "4": "2026-12-10T10:00:01.000Z" });
+  });
+
   it("an unread notification whose thread shows nothing new is still listed once", async () => {
     bc.unreads = [note(2, { thread: 20, anchor: 99 })];
     bc.setComments(20, []); // the comment was removed

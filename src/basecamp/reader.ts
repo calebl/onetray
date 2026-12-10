@@ -262,7 +262,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const unread = !!r.unread_at;
     const afterLastRead = !!state.readAt && Date.parse(s) > Date.parse(state.readAt);
     const active = unread || afterLastRead || pendingReadings.has(id);
-    if (QUIET.has(r.type ?? "") || prev === s) {
+    if (r.section === "bubbles" || QUIET.has(r.type ?? "") || prev === s) {
       next[id] = s;
       pendingReadings.delete(id);
       continue;

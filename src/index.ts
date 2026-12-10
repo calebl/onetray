@@ -79,10 +79,11 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
   const url = new URL(request.url);
   const state = url.searchParams.get("state") ?? "";
   const code = url.searchParams.get("code") ?? "";
-  if (url.searchParams.get("error")) return page("Basecamp sign-in was not completed", url.searchParams.get("error")!, 400);
-  if (!state || !code || !(await takeOAuthState(env.DB, "basecamp", state))) {
+  if (!state || !(await takeOAuthState(env.DB, "basecamp", state))) {
     return page("Sign-in expired", "That sign-in link is stale or was already used. Start again from Accounts.", 400);
   }
+  if (url.searchParams.get("error")) return page("Basecamp sign-in was not completed", url.searchParams.get("error")!, 400);
+  if (!code) return page("Sign-in expired", "That sign-in callback did not include a code. Start again from Accounts.", 400);
   const app = await basecampApp(env);
   if (!app) return page(...NOT_SET_UP, 409);
   let token;
@@ -139,7 +140,15 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
       try {
         ownsAttempt = await stub.cancelSignIn(attempt);
       } catch {}
-      if (!ownsAttempt) throw e;
+      if (!ownsAttempt) {
+        if (accountSaved) {
+          try {
+            const status = await stub.status();
+            if (!status.connected && !status.pendingSignIn) await markDisconnected(env.DB, id);
+          } catch {}
+        }
+        throw e;
+      }
       if (accountSaved) {
         if (existing) await restoreAccount(env.DB, existing);
         else await deleteAccount(env.DB, id);

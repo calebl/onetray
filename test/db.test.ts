@@ -199,15 +199,24 @@ describe("verbs", () => {
     expect(events.filter((event) => event === "done" || event === "dismissed")).toHaveLength(1);
   });
 
-  it("a losing concurrent mute does not skip matching items", async () => {
+  it("a concurrent mute changes matching items only when it wins", async () => {
     const a = await idOf("a");
     const b = await idOf("b");
     const [muted, done] = await Promise.allSettled([mute(env.DB, a, "thread"), markDone(env.DB, a)]);
-    expect(muted.status).toBe("rejected");
-    expect(done.status).toBe("fulfilled");
-    expect(await ids("open")).toEqual(["b"]);
-    expect((await itemLedger(env.DB, b)).map((line) => line.event)).toEqual(["received"]);
-    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM rules WHERE active = 1").first())!.n).toBe(0);
+    expect([muted, done].filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    if (muted.status === "fulfilled") {
+      expect(done.status).toBe("rejected");
+      expect(await env.DB.prepare("SELECT state, outcome FROM items WHERE id = ?").bind(a).first()).toEqual({ state: "processed", outcome: "muted" });
+      expect(await ids("open")).toEqual([]);
+      expect((await itemLedger(env.DB, b)).map((line) => line.event)).toEqual(["received", "skipped"]);
+      expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM rules WHERE active = 1").first())!.n).toBe(1);
+    } else {
+      expect(done.status).toBe("fulfilled");
+      expect(await env.DB.prepare("SELECT state, outcome FROM items WHERE id = ?").bind(a).first()).toEqual({ state: "processed", outcome: "done" });
+      expect(await ids("open")).toEqual(["b"]);
+      expect((await itemLedger(env.DB, b)).map((line) => line.event)).toEqual(["received"]);
+      expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM rules WHERE active = 1").first())!.n).toBe(0);
+    }
   });
 
   it("the source filter returns only that source", async () => {

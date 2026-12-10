@@ -7,13 +7,12 @@ import { createScheduledController, runDurableObjectAlarm, runInDurableObject, S
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pollerStub, type AccountPoller } from "../src/account";
-import { accountId } from "../src/db";
 import worker from "../src/index";
 import { comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
 const ORIGIN = "https://onetray.app";
-const ACCOUNT_ID = accountId("basecamp", String(IDENTITY.id));
+const ACCOUNT_ID = "owner~basecamp-9999999";
 
 let bc: FakeBasecamp;
 let keys: CryptoKeyPair;
@@ -235,6 +234,18 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await call(`/oauth/basecamp/callback?code=abc&state=forged`)).status).toBe(400);
   });
 
+  it("consumes a valid state when Basecamp denies the sign-in", async () => {
+    await setUp();
+    const start = await call("/oauth/basecamp/start");
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    const denied = await call(`/oauth/basecamp/callback?error=access_denied&state=${state}`);
+    expect(denied.status).toBe(400);
+    expect(await denied.text()).toContain("access_denied");
+    expect((await call(`/oauth/basecamp/callback?code=abc&state=${state}`)).status).toBe(400);
+    const forged = await call("/oauth/basecamp/callback?error=access_denied&state=forged");
+    expect(await forged.text()).toContain("Sign-in expired");
+  });
+
   it("a D1 failure after staging a replacement leaves the real poller and account intact", async () => {
     await signIn();
     await runDurableObjectAlarm(stub());
@@ -301,6 +312,31 @@ describe("Basecamp sign-in and the poller", () => {
     expect(await env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual(beforeAccount);
   });
 
+  it("a disconnect after staging is not overwritten by the callback's D1 write", async () => {
+    await signIn();
+    const start = await call("/oauth/basecamp/start");
+    const oauthState = new URL(start.headers.get("location")!).searchParams.get("state");
+    bc.accounts = [{ ...bc.accounts[0]!, name: "Disconnected replacement" }];
+    const disconnectedStub = {
+      stageSignIn: vi.fn(async () => { await env.DB.prepare("UPDATE accounts SET status = 'disconnected' WHERE id = ?").bind(ACCOUNT_ID).run(); }),
+      commitSignIn: vi.fn(async () => { throw new Error("this sign-in attempt was superseded"); }),
+      cancelSignIn: vi.fn(async () => false),
+      status: vi.fn(async () => ({ connected: false, pendingSignIn: false })),
+    };
+    const disconnectedEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "ACCOUNT") return { idFromName: () => ({}), get: () => disconnectedStub };
+        return Reflect.get(target, property);
+      },
+    });
+    const request = new Request(`${ORIGIN}/oauth/basecamp/callback?code=replacement&state=${oauthState}`, {
+      headers: { "cf-access-jwt-assertion": await jwt({}) },
+    });
+
+    expect((await worker.fetch(request, disconnectedEnv)).status).toBe(502);
+    expect(await env.DB.prepare("SELECT status FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first()).toEqual({ status: "disconnected" });
+  });
+
   it("a superseded callback may leave its D1 label without rolling back the winning poller", async () => {
     await signIn();
     const start = await call("/oauth/basecamp/start");
@@ -310,6 +346,7 @@ describe("Basecamp sign-in and the poller", () => {
       stageSignIn: vi.fn(async () => {}),
       commitSignIn: vi.fn(async () => { throw new Error("this sign-in attempt was superseded"); }),
       cancelSignIn: vi.fn(async () => false),
+      status: vi.fn(async () => ({ connected: true, pendingSignIn: true })),
       disconnect: vi.fn(async () => {}),
     };
     const supersededEnv = new Proxy(env, {
@@ -440,6 +477,7 @@ describe("Basecamp sign-in and the poller", () => {
     const status = await stub().status();
     expect((await env.DB.prepare("SELECT status_detail FROM accounts").first())!.status_detail).toContain("429");
     expect(Date.parse(status.nextReadAt!)).toBeGreaterThanOrEqual(before + 119_000);
+    expect(Date.parse(status.nextReadAt!)).toBeLessThanOrEqual(before + 125_000);
   });
 
   it("halts only when Basecamp rejects the refresh grant", async () => {
