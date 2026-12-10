@@ -157,18 +157,23 @@ describe("chats and Pings", () => {
     expect(threadCalls()).toHaveLength(3);
   });
 
-  it("keeps chat cursors when the page cap cannot reach the saved cursor", async () => {
+  it("lists fetched chat lines and a Basecamp handoff when the page cap is reached", async () => {
     bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 100, path: "chats", section: "chats", title: "Campfire" })];
     bc.setLines(77, [line(100)]);
     await read();
-    const before = structuredClone(state);
     bc.pageSize = 2;
     bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 101, path: "chats", section: "chats", title: "Campfire", at: "2026-12-10T11:00:00.000Z" })];
     bc.setLines(77, Array.from({ length: 10 }, (_, i) => line(101 + i)));
     const r = await read();
-    expect(r.items).toEqual([]);
-    expect(r.failed[0]).toContain("more than 4 pages");
-    expect(state).toEqual(before);
+    expect(r.items.slice(0, -1).map((i) => i.externalKey)).toEqual(["line:103", "line:104", "line:105", "line:106", "line:107", "line:108", "line:109", "line:110"]);
+    expect(r.items.at(-1)).toMatchObject({
+      kind: "thread-overflow",
+      text: "more in this thread than onetray read - open in Basecamp",
+      url: expect.stringContaining("/chats/77"),
+    });
+    expect(r.pending).toBe(0);
+    expect(r.failed).toEqual([]);
+    expect(state.threads![`${PROJECT}:77`]).toBe(110);
   });
 
   it("a Ping line is a ping", async () => {
@@ -212,6 +217,25 @@ describe("limits and edges", () => {
     bc.setComments(20, [21, 22, 23, 24, 25].map((id) => comment(id, { parent: 20 })));
     const r = await read();
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:25"]);
+  });
+
+  it("lists fetched comments and a Basecamp handoff when the page cap is reached", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 100 })];
+    bc.setComments(20, [comment(100, { parent: 20 })]);
+    await read();
+    bc.pageSize = 1;
+    bc.unreads = [note(2, { thread: 20, anchor: 101, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, Array.from({ length: 22 }, (_, i) => comment(101 + i, { parent: 20 })));
+    const r = await read();
+    expect(r.items.slice(0, -1).map((i) => i.externalKey)).toEqual(Array.from({ length: 20 }, (_, i) => `comment:${101 + i}`));
+    expect(r.items.at(-1)).toMatchObject({
+      kind: "thread-overflow",
+      text: "more in this thread than onetray read - open in Basecamp",
+      url: expect.stringContaining("/todos/20"),
+    });
+    expect(r.pending).toBe(0);
+    expect(r.failed).toEqual([]);
+    expect(state.threads![`${PROJECT}:20`]).toBe(120);
   });
 
   it("sends Basecamp a User-Agent", async () => {

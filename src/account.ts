@@ -18,6 +18,7 @@ import type { Env } from "./env";
 import { agentEmails, basecampApp } from "./settings";
 
 export const POLL_MS = 30_000;
+export const MAX_SEATS = 40;
 const RETRY_MS = 60_000;
 const REFRESH_BEFORE_MS = 2 * 24 * 3600 * 1000;
 const IDENTITY_EVERY_MS = 3600 * 1000;
@@ -94,6 +95,7 @@ export class AccountPoller extends DurableObject<Env> {
 
   /** Store a fresh grant (sign-in or sign-in again) and read at once. Cursors of seats still in the grant are kept. */
   async signIn(input: ConnectInput): Promise<void> {
+    if (input.seats.length > MAX_SEATS) throw new Error(`a Basecamp sign-in may contain at most ${MAX_SEATS} accounts`);
     const old = await this.meta();
     await this.saveGrant(input.token);
     const meta: Meta = {

@@ -9,7 +9,7 @@
  */
 import type { AuthorRole, NewItem } from "../items";
 import { history, htmlToText, oneLine } from "../util";
-import { BudgetSpent, type BasecampApi } from "./api";
+import { BudgetSpent, type BasecampApi, type ThreadPage } from "./api";
 import type { BcComment, BcPerson, BcReading } from "./types";
 
 /** One Basecamp account inside the owner's grant, with the owner's person there. */
@@ -118,7 +118,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   const items: NewItem[] = [];
   const notes: string[] = [];
   const failed: string[] = [];
-  const cache = new Map<string, BcComment[]>();
+  const cache = new Map<string, ThreadPage<BcComment>>();
   let pending = 0;
   let seeded = 0;
 
@@ -151,6 +151,24 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       createdAt: stamp(r),
     };
   };
+
+  const truncatedItem = (r: BcReading, w: Where): NewItem => ({
+    externalKey: `thread-overflow:${w.bucket}:${w.thread}:${stamp(r)}`,
+    kind: "thread-overflow",
+    kindLabel: "has more activity",
+    accountLabel: seat.name,
+    authorId: null,
+    authorName: "onetray",
+    authorEmail: null,
+    authorRole: "unknown",
+    title: "More in this thread",
+    text: "more in this thread than onetray read - open in Basecamp",
+    url: r.app_url ?? null,
+    containerId: w.bucket,
+    containerName: r.bucket_name ?? null,
+    threadKey: threadKey(w, r),
+    createdAt: stamp(r),
+  });
 
   const entryItem = (
     r: BcReading,
@@ -195,13 +213,14 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       if (anchored) start = w.anchor! - 1;
       else since = r.unread_at ?? null;
     }
-    let entries = cache.get(key);
-    if (!entries) {
-      entries = chat
+    let page = cache.get(key);
+    if (!page) {
+      page = chat
         ? await api.lines(seat.href, w.bucket!, w.thread!, cursor ?? (anchored ? w.anchor! - 1 : null))
         : await api.comments(seat.href, w.bucket!, w.thread!);
-      cache.set(key, entries);
+      cache.set(key, page);
     }
+    const entries = page.entries;
     const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);
     if (cursor === undefined && !unread) {
       threads[key] = newest; // a read notification's thread with no cursor: its history, seeded
@@ -225,6 +244,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       out.push(entryItem(r, w, c, chat ? "line" : "comment", kind, label));
     }
     threads[key] = Math.max(cursor ?? 0, newest, start);
+    if (page.truncated) out.push(truncatedItem(r, w));
     // An unread notification whose thread shows nothing new (a removed comment, an edit) is still listed once.
     if (out.length === 0 && unread && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
     return out;

@@ -4,7 +4,7 @@
  * /api/* and /oauth/* answer only the owner (a verified Cloudflare Access identity equal to OWNER_EMAIL);
  * /hooks/* sits outside Access and is checked here by its random path segment, and only ever wakes a poller.
  */
-import { pollerStub } from "./account";
+import { MAX_SEATS, pollerStub } from "./account";
 import { viewer } from "./access";
 import { BasecampApi, BasecampError } from "./basecamp/api";
 import { authorizeUrl, exchangeCode, redirectUri } from "./basecamp/oauth";
@@ -39,6 +39,7 @@ import { json, randomToken, sameSecret } from "./util";
 export { AccountPoller } from "./account";
 
 const VIEWS: View[] = ["open", "deferred", "processed"];
+const OAUTH_CALLBACK_BUDGET = MAX_SEATS + 3;
 const SCOPES: MuteScope[] = ["thread", "sender", "container"];
 
 function page(title: string, body: string, status = 200): Response {
@@ -88,7 +89,7 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
   } catch (e) {
     return page("Basecamp sign-in failed", (e as Error).message, 502);
   }
-  const api = new BasecampApi(token.access_token, env.USER_AGENT, 20);
+  const api = new BasecampApi(token.access_token, env.USER_AGENT, OAUTH_CALLBACK_BUDGET);
   try {
     const auth = await api.authorization();
     const email = auth.identity?.email_address?.trim().toLowerCase() ?? null;
@@ -104,6 +105,7 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
     }
     const bc3 = (auth.accounts ?? []).filter((a) => a.product === "bc3");
     if (bc3.length === 0) return page("No Basecamp account", "That sign-in has no Basecamp (bc3) account to read.", 400);
+    if (bc3.length > MAX_SEATS) return page("Too many Basecamp accounts", `This version supports up to ${MAX_SEATS} accounts in one sign-in.`, 400);
     const seats: Seat[] = [];
     for (const a of bc3) {
       const me = await api.profile(a.href);

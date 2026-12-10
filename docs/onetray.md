@@ -146,9 +146,10 @@ cursor: when it last became unread (`unread_at`), else when it changed.
 - **Mentions.** A comment or line that @mentions the owner, or one a mention notification names,
   is a `mention`. A mention notification for a comment already listed lists it again under the
   same key, which upgrades the stored item to a mention instead of adding a second one.
-- **Comments are read in full**: every page, following Basecamp's `Link` headers (basecamp-mate's
-  "`--all`" rule). Chat lines are read newest first, following pages only until the thread's
-  cursor is reached.
+- **Thread pages.** Comments are read oldest first for up to 20 pages; chat lines are read
+  newest first for up to four pages or until the saved cursor is reached. If activity exceeds
+  either cap, every fetched entry becomes an item and onetray adds a visible “more in this
+  thread than onetray read - open in Basecamp” item linking back to the thread.
 - **A notification about the recording itself** (an assignment, a completion, a new message, a
   check-in reminder) is one item while it is unread, keyed by its id and `unread_at`, so it is
   listed again only when Basecamp marks it unread again.
@@ -160,10 +161,11 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
   it; a failed readings read changes nothing.
-- **Limits:** one read makes at most 40 requests (inside Workers Free's 50 subrequests and
-  Basecamp's 50 requests per 10 seconds); notifications past that wait for the next read, 10
-  seconds later. The poller persists a round-robin seat resume point so a busy earlier seat
-  cannot starve later seats. A 429 waits for `Retry-After`.
+- **Limits:** one sign-in may contain up to 40 Basecamp accounts; the OAuth callback budgets
+  identity and profile verification for all of them. One poll makes at most 40 requests (inside
+  Workers Free's 50 subrequests and Basecamp's 50 requests per 10 seconds); notifications past
+  that wait for the next read, 10 seconds later. The poller persists a round-robin seat resume
+  point so a busy earlier seat cannot starve later seats. A 429 waits for `Retry-After`.
 - **No writes.** onetray does not mark notifications read in Basecamp in phase 1: the cursor,
   never the read flag, decides what is new, so the owner reading in Basecamp loses nothing.
 

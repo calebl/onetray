@@ -236,26 +236,21 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(1);
   });
 
-  it("rotates the starting seat when the request budget runs out", async () => {
+  it("connects a large grant through OAuth and rotates seats when the poll budget runs out", async () => {
     await setUp();
-    const seats = Array.from({ length: 21 }, (_, i) => {
-      const accountId = 10_000 + i;
-      const href = `https://3.basecampapi.com/${accountId}`;
-      bc.accounts.push({ product: "bc3", id: accountId, name: `Seat ${i + 1}`, href, app_href: `https://3.basecamp.com/${accountId}` });
-      bc.profiles.set(accountId, { ...OWNER });
-      return { accountId, name: `Seat ${i + 1}`, href, appHref: `https://3.basecamp.com/${accountId}`, personId: OWNER.id, personSgid: OWNER.attachable_sgid ?? null };
+    bc.accounts = Array.from({ length: 40 }, (_, i) => {
+      const id = 10_000 + i;
+      bc.profiles.set(id, { ...OWNER });
+      return { product: "bc3", id, name: `Seat ${i + 1}`, href: `https://3.basecampapi.com/${id}`, app_href: `https://3.basecamp.com/${id}` };
     });
-    bc.accounts = bc.accounts.slice(1);
-    await stub().signIn({
-      accountId: ACCOUNT_ID,
-      token: { access_token: "access-rotation", refresh_token: "refresh-rotation", expires_in: 1209600 },
-      identityId: String(IDENTITY.id),
-      identityName: "Owner Person",
-      identityEmail: "owner@example.com",
-      seats,
-    });
+    const start = await call("/oauth/basecamp/start");
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    const back = await call(`/oauth/basecamp/callback?code=large&state=${state}`);
+    expect(back.status).toBe(302);
+    expect((await stub().status()).seats).toHaveLength(40);
+
     await runDurableObjectAlarm(stub());
-    const meta = await runInDurableObject(stub(), (_o: AccountPoller, state) => state.storage.get<any>("meta"));
+    const meta = await runInDurableObject(stub(), (_o: AccountPoller, storage) => storage.storage.get<any>("meta"));
     expect(meta.nextSeatIndex).toBe(20);
     bc.calls = [];
     await runDurableObjectAlarm(stub());

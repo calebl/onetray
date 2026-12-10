@@ -26,6 +26,11 @@ export class BudgetSpent extends Error {
 
 export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
+export interface ThreadPage<T> {
+  entries: T[];
+  truncated: boolean;
+}
+
 function nextLink(link: string | null): string | null {
   if (!link) return null;
   const m = /<([^>]+)>;\s*rel="next"/.exec(link);
@@ -106,14 +111,20 @@ export class BasecampApi {
     return this.get<BcReadings>(`${href}/my/readings.json`);
   }
 
-  /** Every comment on a recording (every page: a thread past the first page is still read), oldest first by id. */
-  async comments(href: string, bucket: string, recording: number): Promise<BcComment[]> {
-    const list = await this.all<BcComment>(`${href}/buckets/${bucket}/recordings/${recording}/comments.json`, 20);
-    return list.sort((a, b) => a.id - b.id);
+  /** Comments fetched from a recording, oldest first by id, with an explicit cap signal. */
+  async comments(href: string, bucket: string, recording: number, maxPages = 20): Promise<ThreadPage<BcComment>> {
+    const entries: BcComment[] = [];
+    let next: string | null = `${href}/buckets/${bucket}/recordings/${recording}/comments.json`;
+    for (let page = 0; next && page < maxPages; page++) {
+      const r: { data: unknown; next: string | null } = await this.call("GET", next);
+      entries.push(...((r.data as BcComment[] | null) ?? []));
+      next = r.next;
+    }
+    return { entries: entries.sort((a, b) => a.id - b.id), truncated: next !== null };
   }
 
-  /** A chat's (Campfire's or Ping's) complete set of lines newer than `after`, oldest first by id. */
-  async lines(href: string, bucket: string, chat: number, after: number | null, maxPages = 4): Promise<BcLine[]> {
+  /** Chat or Ping lines fetched newer than `after`, oldest first by id, with an explicit cap signal. */
+  async lines(href: string, bucket: string, chat: number, after: number | null, maxPages = 4): Promise<ThreadPage<BcLine>> {
     const out = new Map<number, BcLine>();
     const url = `${href}/buckets/${bucket}/chats/${chat}/lines.json`;
     let next: string | null = url;
@@ -125,8 +136,7 @@ export class BasecampApi {
       reached = batch.length === 0 || (after !== null && batch.some((l) => l.id <= after));
       next = reached ? null : r.next;
     }
-    if (next && !reached) throw new BasecampError(`GET ${new URL(url).pathname}: more than ${maxPages} pages before the saved cursor`, 0);
-    return [...out.values()].sort((a, b) => a.id - b.id);
+    return { entries: [...out.values()].sort((a, b) => a.id - b.id), truncated: next !== null && !reached };
   }
 
   projects(href: string): Promise<BcProject[]> {
