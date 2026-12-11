@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "onetray",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "onetray.app", "custom_domain": true }],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/hooks/*", "/oauth/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "onetray",
+      "database_id": "52da7e4e-bcdc-426a-9cf5-3c2e46f268d0",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "ACCOUNT", "class_name": "AccountPoller" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountPoller"] }],
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "observability": { "enabled": true },
+  "vars": {
+    "PUBLIC_URL": "https://onetray.app",
+    "ACCESS_TEAM_DOMAIN": "square-wildflower-3a71.cloudflareaccess.com",
+    "USER_AGENT": "onetray (https://onetray.app)"
+  }
+  // Infrastructure secrets, set once at deploy with `wrangler secret put` (they survive deploys; see
+  // docs/deploy.md): OWNER_EMAIL, ACCESS_AUD, TOKEN_KEY. The owner never sets these; platform OAuth apps and
+  // agent seats are entered in the app (Accounts page). Unset, the Worker fails closed: OWNER_EMAIL or
+  // ACCESS_AUD missing answers 403 to everything signed-in.
+}

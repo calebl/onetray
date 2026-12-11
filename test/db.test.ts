@@ -1,0 +1,228 @@
+/** The tray's storage contract (docs/onetray.md "Items and the ledger"): no duplicates, append-only ledger, verbs. */
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  accountId,
+  counts,
+  defer,
+  drop,
+  ensureOwner,
+  insertItems,
+  itemLedger,
+  listItems,
+  markDone,
+  mute,
+  reopenDue,
+  undo,
+  upsertAccount,
+} from "../src/db";
+import type { NewItem } from "../src/items";
+import { resetDb } from "./reset";
+
+const ACCT = accountId("basecamp", "1");
+const GH_ACCT = accountId("github", "owner");
+
+function item(key: string, o: Partial<NewItem> = {}): NewItem {
+  return {
+    externalKey: key,
+    kind: "comment",
+    kindLabel: "commented",
+    accountLabel: "Honcho Design",
+    authorId: "2002",
+    authorName: "Jane Doe",
+    authorEmail: "jane@corp.example",
+    authorRole: "team",
+    title: "Re: Launch plan",
+    text: "see https://github.com/acme/site/pull/12 and acme/site#13",
+    textIsExcerpt: false,
+    url: "https://3.basecamp.com/1/buckets/5/todos/20#__recording_21",
+    containerId: "5",
+    containerName: "Leto",
+    threadKey: "basecamp:1:5:20",
+    createdAt: "2026-12-10T10:00:00.000Z",
+    ...o,
+  };
+}
+
+async function ids(view: "open" | "deferred" | "processed") {
+  return (await listItems(env.DB, { view })).map((i) => i.external_key);
+}
+
+async function idOf(key: string): Promise<number> {
+  const r = await env.DB.prepare("SELECT id FROM items WHERE external_key = ?").bind(key).first<{ id: number }>();
+  return r!.id;
+}
+
+beforeEach(async () => {
+  await resetDb();
+  await ensureOwner(env.DB, "owner@example.com");
+  await upsertAccount(env.DB, { id: ACCT, source: "basecamp", identityId: "1", identityName: "Owner", identityEmail: "o@x", label: "Honcho Design", hookPath: "h" });
+});
+
+describe("account ownership", () => {
+  it("allows two users to connect the same source identity", async () => {
+    await env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('other', 'other@example.com', '2026-12-10T00:00:00.000Z')").run();
+    await env.DB
+      .prepare(
+        "INSERT INTO accounts (id, user_id, source, identity_id, label, status, connected_at) VALUES (?, 'other', 'basecamp', '1', 'Other Basecamp', 'ok', '2026-12-10T00:00:00.000Z')",
+      )
+      .bind("other~basecamp-1")
+      .run();
+    const rows = await env.DB.prepare("SELECT user_id, identity_id FROM accounts ORDER BY user_id").all();
+    expect(rows.results).toEqual([
+      { user_id: "other", identity_id: "1" },
+      { user_id: "owner", identity_id: "1" },
+    ]);
+    await expect(
+      env.DB
+        .prepare(
+          "INSERT INTO accounts (id, user_id, source, identity_id, label, status, connected_at) VALUES ('basecamp-2', 'other', 'basecamp', '2', 'Unscoped', 'ok', '2026-12-10T00:00:00.000Z')",
+        )
+        .run(),
+    ).rejects.toThrow();
+  });
+});
+
+describe("insertItems", () => {
+  it("adds each item once, lists them oldest first, and records links and people for grouping", async () => {
+    const r1 = await insertItems(env.DB, ACCT, "basecamp", [
+      item("comment:22", { createdAt: "2026-12-10T11:00:00.000Z" }),
+      item("comment:21", { createdAt: "2026-12-10T09:00:00.000Z" }),
+    ]);
+    const r2 = await insertItems(env.DB, ACCT, "basecamp", [item("comment:21")]);
+    expect(r1).toEqual({ added: 2, skipped: 0, upgraded: 0 });
+    expect(r2).toEqual({ added: 0, skipped: 0, upgraded: 0 });
+    expect(await ids("open")).toEqual(["comment:21", "comment:22"]);
+    const links = await env.DB.prepare("SELECT kind, value FROM links WHERE item_id = ? ORDER BY kind, value").bind(await idOf("comment:21")).all();
+    expect(links.results).toEqual([
+      { kind: "basecamp-recording", value: "20" },
+      { kind: "basecamp-recording", value: "21" },
+      { kind: "github-ref", value: "acme/site#12" },
+      { kind: "github-ref", value: "acme/site#13" },
+      { kind: "url", value: "3.basecamp.com/1/buckets/5/todos/20" },
+      { kind: "url", value: "github.com/acme/site/pull/12" },
+    ]);
+    const people = await env.DB.prepare("SELECT role, source, person_id, name, user_id FROM people").all();
+    expect(people.results).toHaveLength(2);
+    expect(people.results.every((row) => row.user_id === "owner")).toBe(true);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE user_id = 'owner' AND item_id = ?").bind(await idOf("comment:21")).first<{ n: number }>())!.n).toBe(6);
+    expect(await itemLedger(env.DB, await idOf("comment:21"))).toMatchObject([{ event: "received" }]);
+  });
+
+  it("stores whether an item's text is an excerpt", async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("reading:23", { textIsExcerpt: true })]);
+    expect(await env.DB.prepare("SELECT text_is_excerpt FROM items WHERE external_key = 'reading:23'").first()).toEqual({ text_is_excerpt: 1 });
+  });
+
+  it("upgrades a stored comment to a mention, once", async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("comment:21")]);
+    const r = await insertItems(env.DB, ACCT, "basecamp", [item("comment:21", { kind: "mention", kindLabel: "mentioned you" })]);
+    expect(r.upgraded).toBe(1);
+    const row = await env.DB.prepare("SELECT kind, kind_label FROM items").first();
+    expect(row).toEqual({ kind: "mention", kind_label: "mentioned you" });
+  });
+});
+
+describe("verbs", () => {
+  beforeEach(async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("a"), item("b", { createdAt: "2026-12-10T10:00:01.000Z" })]);
+  });
+
+  it("Done and Drop move an item to Processed with a ledger line; Undo reopens it with another", async () => {
+    const a = await idOf("a");
+    const b = await idOf("b");
+    await markDone(env.DB, a);
+    await drop(env.DB, b, "not mine");
+    expect(await ids("open")).toEqual([]);
+    expect(await ids("processed")).toHaveLength(2);
+    await expect(markDone(env.DB, a)).rejects.toThrow(/already processed/);
+    await undo(env.DB, a);
+    expect(await ids("open")).toEqual(["a"]);
+    expect((await itemLedger(env.DB, a)).map((l) => [l.event, l.via])).toEqual([
+      ["received", null],
+      ["done", "tray"],
+      ["reopened", "undo"],
+    ]);
+    expect((await itemLedger(env.DB, b)).at(-1)).toMatchObject({ event: "dismissed", reason: "not mine" });
+    expect(await counts(env.DB)).toEqual({ open: 1, deferred: 0, processed: 1 });
+  });
+
+  it("Defer hides an item until its date; the cron reopens it then", async () => {
+    const a = await idOf("a");
+    await defer(env.DB, a, "2026-12-11T09:00:00.000Z", "2026-12-10T12:00:00.000Z");
+    expect((await listItems(env.DB, { view: "open", now: "2026-12-10T12:00:00.000Z" })).map((i) => i.external_key)).toEqual(["b"]);
+    expect((await listItems(env.DB, { view: "deferred", now: "2026-12-10T12:00:00.000Z" })).map((i) => i.external_key)).toEqual(["a"]);
+    // Once the date passes, the list shows it before the cron runs, and the cron records the reopening.
+    expect((await listItems(env.DB, { view: "open", now: "2026-12-11T09:00:01.000Z" })).map((i) => i.external_key)).toEqual(["a", "b"]);
+    expect(await reopenDue(env.DB, "2026-12-11T09:00:01.000Z")).toBe(1);
+    expect((await itemLedger(env.DB, a)).map((l) => l.event)).toEqual(["received", "deferred", "reopened"]);
+    await expect(defer(env.DB, a, "yesterday-ish")).rejects.toThrow(/date/);
+  });
+
+  it("Mute makes a rule: the item and the open items it matches go to Processed, and later ones arrive skipped", async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("other-thread", { threadKey: "basecamp:1:5:99" })]);
+    const a = await idOf("a");
+    const res = await mute(env.DB, a, "thread");
+    expect(res).toMatchObject({ label: 'thread "Re: Launch plan"', also: 1 });
+    expect(await ids("open")).toEqual(["other-thread"]);
+    const later = await insertItems(env.DB, ACCT, "basecamp", [item("c")]);
+    expect(later).toEqual({ added: 0, skipped: 1, upgraded: 0 });
+    const c = await env.DB.prepare("SELECT state, outcome FROM items WHERE external_key = 'c'").first();
+    expect(c).toEqual({ state: "processed", outcome: "skipped" });
+
+    // Undo on the muted item ends the rule and reopens what it skipped.
+    await undo(env.DB, a);
+    expect(await ids("open")).toEqual(["a", "other-thread", "c", "b"]); // by the source's time, then arrival
+    expect((await itemLedger(env.DB, a)).map((l) => l.event)).toEqual(["received", "muted", "unmuted", "reopened"]);
+    expect((await itemLedger(env.DB, await idOf("c"))).map((l) => [l.event, l.via])).toEqual([
+      ["received", null],
+      ["skipped", null],
+      ["reopened", "unmute"],
+    ]);
+    expect((await insertItems(env.DB, ACCT, "basecamp", [item("d")])).added).toBe(1);
+  });
+
+  it("Mute by sender and by project; nothing to mute is refused", async () => {
+    await mute(env.DB, await idOf("a"), "sender");
+    expect(await ids("open")).toEqual([]);
+    await insertItems(env.DB, ACCT, "basecamp", [item("x", { authorId: null, containerId: null })]);
+    await expect(mute(env.DB, await idOf("x"), "sender")).rejects.toThrow(/no sender/);
+    await expect(mute(env.DB, await idOf("x"), "container")).rejects.toThrow(/no container/);
+  });
+
+  it("allows only one concurrent outcome for an item", async () => {
+    const a = await idOf("a");
+    const results = await Promise.allSettled([markDone(env.DB, a), drop(env.DB, a, "noise")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    const events = (await itemLedger(env.DB, a)).map((line) => line.event);
+    expect(events.filter((event) => event === "done" || event === "dismissed")).toHaveLength(1);
+  });
+
+  it("a concurrent mute changes matching items only when it wins", async () => {
+    const a = await idOf("a");
+    const b = await idOf("b");
+    const [muted, done] = await Promise.allSettled([mute(env.DB, a, "thread"), markDone(env.DB, a)]);
+    expect([muted, done].filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    if (muted.status === "fulfilled") {
+      expect(done.status).toBe("rejected");
+      expect(await env.DB.prepare("SELECT state, outcome FROM items WHERE id = ?").bind(a).first()).toEqual({ state: "processed", outcome: "muted" });
+      expect(await ids("open")).toEqual([]);
+      expect((await itemLedger(env.DB, b)).map((line) => line.event)).toEqual(["received", "skipped"]);
+      expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM rules WHERE active = 1").first())!.n).toBe(1);
+    } else {
+      expect(done.status).toBe("fulfilled");
+      expect(await env.DB.prepare("SELECT state, outcome FROM items WHERE id = ?").bind(a).first()).toEqual({ state: "processed", outcome: "done" });
+      expect(await ids("open")).toEqual(["b"]);
+      expect((await itemLedger(env.DB, b)).map((line) => line.event)).toEqual(["received"]);
+      expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM rules WHERE active = 1").first())!.n).toBe(0);
+    }
+  });
+
+  it("the source filter returns only that source", async () => {
+    await upsertAccount(env.DB, { id: GH_ACCT, source: "github", identityId: "owner", identityName: "Owner", identityEmail: "owner@example.com", label: "calebl", hookPath: "gh" });
+    await insertItems(env.DB, GH_ACCT, "github", [item("github:1", { accountLabel: "calebl" })]);
+    expect((await listItems(env.DB, { view: "open", source: "basecamp" })).map((row) => row.external_key)).toEqual(["a", "b"]);
+    expect((await listItems(env.DB, { view: "open", source: "github" })).map((row) => row.external_key)).toEqual(["github:1"]);
+  });
+});
