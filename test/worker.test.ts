@@ -219,14 +219,15 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
   });
 
-  it("refuses to connect an agent's seat", async () => {
+  it("refuses to connect an agent's seat (it is not the owner's identity)", async () => {
     bc.identity = { ...IDENTITY, email_address: "agent@example.com" };
     await setUp();
     const start = await call("/oauth/basecamp/start");
     const state = new URL(start.headers.get("location")!).searchParams.get("state");
     const back = await call(`/oauth/basecamp/callback?code=abc&state=${state}`);
     expect(back.status).toBe(403);
-    expect(await back.text()).toContain("agent");
+    // The owner-email check refuses first; an agent seat can never be the owner (saving the owner as an agent is refused).
+    expect(await back.text()).toContain("Sign in to Basecamp as owner@example.com");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first())!.n).toBe(0);
   });
 
@@ -596,7 +597,14 @@ describe("Basecamp sign-in and the poller", () => {
     await stub().stageSignIn({ ...input, seats: [{ ...input.seats[0]!, name: "Older account" }] }, "older-attempt");
     await stub().stageSignIn(input, "newer-attempt");
 
-    await expect(stub().commitSignIn("older-attempt", { label: "Older account", hookPath: "older-hook" })).rejects.toThrow(/superseded/);
+    // Settle the RPC promise here rather than handing the workerd thenable to `rejects`, which leaves it reported as unhandled.
+    const superseded = await stub()
+      .commitSignIn("older-attempt", { label: "Older account", hookPath: "older-hook" })
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(String(superseded)).toMatch(/superseded/);
     expect(await stub().cancelSignIn("older-attempt")).toBe(false);
     expect((await env.DB.prepare("SELECT label FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first())!.label).toBe("Honcho Design");
     await stub().commitSignIn("newer-attempt", { label: "Newest account", hookPath: "newer-hook" });
