@@ -116,7 +116,12 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   const readings = [...byId.values()].sort((a, b) => stamp(a).localeCompare(stamp(b)) || a.id - b.id);
 
   const cursors = state.readings ?? {};
-  const threads: Record<string, number> = { ...(state.threads ?? {}) };
+  // A thread no unread notification points at was read in Basecamp: its cursor is dropped, so a notification
+  // that turns unread there again is read from its first unread entry, not from where onetray last stopped.
+  const unreadThreads = new Set(readings.map(parseReading).map((w) => `${w.bucket}:${w.thread}`));
+  const threads: Record<string, number> = Object.fromEntries(
+    Object.entries(state.threads ?? {}).filter(([key]) => unreadThreads.has(key)),
+  );
   const next: Record<string, string> = {};
   const unreadIds = new Set(readings.map((r) => String(r.id)));
   // A notification left pending and read in Basecamp since is no longer unread: it is dropped, not retried.
