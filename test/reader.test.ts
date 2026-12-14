@@ -213,6 +213,23 @@ describe("later reads", () => {
     r = await read();
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:30"]);
   });
+
+  it("uses first-read semantics when a sibling unread notification keeps the thread cursor", async () => {
+    state = {};
+    bc.unreads = [note(2, { thread: 20, anchor: 21 }), note(3, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    await read();
+
+    bc.unreads = [note(3, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 })]);
+    let r = await read();
+    expect(r.items).toEqual([]);
+
+    bc.unreads = [note(3, { thread: 20, anchor: 21 }), note(2, { thread: 20, anchor: 30, at: "2026-12-10T12:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 }), comment(30, { parent: 20 })]);
+    r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:30"]);
+  });
 });
 
 describe("chats and Pings", () => {

@@ -116,12 +116,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   const readings = [...byId.values()].sort((a, b) => stamp(a).localeCompare(stamp(b)) || a.id - b.id);
 
   const cursors = state.readings ?? {};
-  // A thread no unread notification points at was read in Basecamp: its cursor is dropped, so a notification
-  // that turns unread there again is read from its first unread entry, not from where onetray last stopped.
-  const unreadThreads = new Set(readings.map(parseReading).map((w) => `${w.bucket}:${w.thread}`));
-  const threads: Record<string, number> = Object.fromEntries(
-    Object.entries(state.threads ?? {}).filter(([key]) => unreadThreads.has(key)),
-  );
+  const threads: Record<string, number> = { ...(state.threads ?? {}) };
   const next: Record<string, string> = {};
   const unreadIds = new Set(readings.map((r) => String(r.id)));
   // A notification left pending and read in Basecamp since is no longer unread: it is dropped, not retried.
@@ -214,9 +209,10 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
    * one, the read starts at its unread time or the previous read boundary. A notification that names an entry
    * the cursor already passed (a late @mention) lists that entry again: its key makes it the same item.
    */
-  const readThread = async (r: BcReading, w: Where, chat: boolean): Promise<NewItem[]> => {
+  const readThread = async (r: BcReading, w: Where, chat: boolean, firstRead: boolean): Promise<NewItem[]> => {
     const key = `${w.bucket}:${w.thread}`;
-    const cursor = threads[key];
+    const savedCursor = threads[key];
+    const cursor = firstRead ? undefined : savedCursor;
     const anchored = w.anchor !== null && w.anchor !== w.thread;
     const mentioned = new Set<number>();
     if (anchored && (r.type === "Mention" || r.section === "mentions")) mentioned.add(w.anchor!);
@@ -244,7 +240,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const ping = r.section === "pings" || w.path === "circles";
     const out: NewItem[] = [];
     if (missingAnchor) {
-      threads[key] = Math.max(cursor ?? 0, newest, start);
+      threads[key] = Math.max(savedCursor ?? 0, newest, start);
       return [readingItem(r, w), truncatedItem(r, w)];
     }
     for (const c of entries) {
@@ -262,7 +258,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
           : ["comment", "commented"];
       out.push(entryItem(r, w, c, chat ? "line" : "comment", kind, label));
     }
-    threads[key] = Math.max(cursor ?? 0, newest, start);
+    threads[key] = Math.max(savedCursor ?? 0, newest, start);
     if (page.truncated) out.push(truncatedItem(r, w));
     if (out.length === 0 && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
     return out;
@@ -299,7 +295,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       continue;
     }
     try {
-      items.push(...(await readThread(r, w, chat)));
+      items.push(...(await readThread(r, w, chat, prev === undefined)));
       next[id] = s;
       pendingReadings.delete(id);
     } catch (e) {
