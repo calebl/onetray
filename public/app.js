@@ -542,11 +542,13 @@ document.addEventListener("keydown", (e) => {
 });
 
 // Fresh items without a reload: every 30 seconds while the page is visible and nothing is expanded.
+// Never on the accounts page: reloading it rebuilds its forms and would wipe a half-entered Client ID or secret.
+const autoRefresh = () => document.visibilityState === "visible" && state.open.size === 0 && state.view !== "accounts";
 setInterval(() => {
-  if (document.visibilityState === "visible" && state.open.size === 0 && state.view !== "accounts") load();
+  if (autoRefresh()) load();
 }, 30000);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && state.open.size === 0) load();
+  if (autoRefresh()) load();
 });
 
 route();

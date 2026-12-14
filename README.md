@@ -19,6 +19,6 @@ Local development requires Node.js 22.12.0 or newer.
 
 ```sh
 npm install
-npm run check   # typecheck + tests in workerd
+npm run check   # typecheck + tests
 npm run dev     # local, see docs/deploy.md
 ```
