@@ -165,12 +165,12 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
   the full recording in Basecamp.
 - **An unread notification whose thread shows nothing new** (a removed comment) is still listed
   once as itself, so an unread notification is never lost.
-- **Clean-up of the earlier history import.** An earlier version listed read notifications from
-  the account's history. On the first successful unread snapshot after upgrading, a sign-in stored by that version
-  uses the unread notification listing to retain its current item boundaries and drops each other
-  open item from that seat, once, by appending a `dismissed` ledger line with the reason "not unread in Basecamp: cleared from the
-  first import"; Undo brings any of them back. Deferred and processed items are left as they are, and
-  nothing is written to Basecamp. Sign-ins made by this version skip the clean-up.
+- **Clear an earlier history import.** An earlier version could list read notifications from the
+  account's history. The connected account card offers **Clear imported history** once: after confirmation,
+  every Open item stored for that sign-in moves to Processed with an appended `dismissed` ledger line.
+  Deferred and already-processed items stay as the owner set them, Undo still works, and nothing is written
+  to Basecamp. The action resets that sign-in's cursors, so its next unread-only sync reopens only items that
+  Basecamp currently lists as unread, with an appended `reopened` ledger line.
 - **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
@@ -233,7 +233,7 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification
 cursors and thread cursors per seat, the round-robin seat resume point, whether the one-time
-clean-up of the earlier history import has run, and each project's registered webhook id or
+Clear imported history action is still available, and each project's registered webhook id or
 polling-only classification.
 
 ## Hosting

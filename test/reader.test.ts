@@ -81,7 +81,6 @@ describe("the first read", () => {
     expect(threadCalls()).toHaveLength(1); // the read notification's thread is not read
     expect(state.readings).toEqual({ "2": "2026-12-10T10:00:01.000Z", "3": "2026-12-10T10:00:01.000Z" });
     expect(state.threads).toEqual({ [`${PROJECT}:20`]: 24 });
-    expect(r.unreadItemKeys).toEqual(["comment:22", "comment:24", "reading:3:2026-12-10T10:00:01.000Z"]);
   });
 
   it("never lists the account's read history, though Basecamp keeps unread_at on read notifications", async () => {
@@ -94,7 +93,6 @@ describe("the first read", () => {
     let r = await read();
     expect(r.items).toEqual([]);
     expect(threadCalls()).toEqual([]);
-    expect(r.unreadItemKeys).toEqual([]);
     r = await read(); // and not on any later read either
     expect(r.items).toEqual([]);
     expect(threadCalls()).toEqual([]);
@@ -329,7 +327,6 @@ describe("limits and edges", () => {
     expect(Object.keys(state.readings!)).toHaveLength(2);
     expect(state.readAt).toEqual(expect.any(String));
     expect(state.pendingReadings).toEqual(["3", "4"]);
-    expect(r.unreadItemKeys).toHaveLength(2);
     r = await read(40);
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:31", "comment:41"]);
     expect(state.pendingReadings).toBeUndefined();

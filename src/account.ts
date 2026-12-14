@@ -10,10 +10,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { BasecampApi, BasecampError, BudgetSpent } from "./basecamp/api";
 import { RefreshRejected, refreshToken } from "./basecamp/oauth";
-import { readSeat, type Seat, type SeatState, type UnreadBoundary } from "./basecamp/reader";
+import { readSeat, type Seat, type SeatState } from "./basecamp/reader";
 import type { BcProject, BcToken } from "./basecamp/types";
 import { seal, unseal } from "./crypto";
-import { dropNotUnread, insertItems, setAccountStatus, upsertAccount } from "./db";
+import { clearImportedHistoryItems, insertItems, setAccountStatus, upsertAccount, VerbError } from "./db";
 import type { Env } from "./env";
 import { agentEmails, basecampApp } from "./settings";
 
@@ -45,11 +45,7 @@ export interface Meta {
   notes: string[];
   webhooks: Record<string, number | null>;
   nextSeatIndex: number;
-  /**
-   * True once open items an earlier version imported from read notification history were cleared. A sign-in
-   * stored before onetray listed only unread notifications has no value here and is cleared from its next unread snapshot.
-   */
-  historyCleared?: boolean;
+  historyClearAvailable?: boolean;
 }
 
 export interface ConnectInput {
@@ -87,6 +83,7 @@ export interface PollerStatus {
   notes: string[];
   nextReadAt: string | null;
   webhooks: number;
+  historyClearAvailable: boolean;
 }
 
 export class AccountPoller extends DurableObject<Env> {
@@ -191,7 +188,7 @@ export class AccountPoller extends DurableObject<Env> {
           notes: [],
           webhooks: old?.webhooks ?? {},
           nextSeatIndex: old?.nextSeatIndex ?? 0,
-          historyCleared: old ? (old.historyCleared ?? false) : true,
+          historyClearAvailable: old?.historyClearAvailable ?? true,
         };
         await storage.put("grant", current.grant);
         await storage.put("meta", meta);
@@ -262,7 +259,22 @@ export class AccountPoller extends DurableObject<Env> {
         notes: meta?.notes ?? [],
         nextReadAt: at ? new Date(at).toISOString() : null,
         webhooks: Object.values(meta?.webhooks ?? {}).filter((id) => id !== null).length,
+        historyClearAvailable: meta?.historyClearAvailable ?? true,
       };
+    });
+  }
+
+  async clearImportedHistory(): Promise<number> {
+    return this.serialize(async () => {
+      const meta = await this.meta();
+      if (!meta || !(await this.ctx.storage.get<string>("grant"))) throw new VerbError("account is not connected", 409);
+      if (meta.historyClearAvailable === false) throw new VerbError("imported history was already cleared", 409);
+      const cleared = await clearImportedHistoryItems(this.env.DB, meta.accountId);
+      for (const seat of meta.seats) await this.ctx.storage.delete(`seat:${seat.accountId}`);
+      meta.historyClearAvailable = false;
+      await this.ctx.storage.put("meta", meta);
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+      return cleared;
     });
   }
 
@@ -311,8 +323,6 @@ export class AccountPoller extends DurableObject<Env> {
         if (!(await this.verifySeat(meta, api, seat, revision))) return null;
       }
       const notes: string[] = [];
-      const unreadItemKeys = new Map<number, string[]>();
-      const unreadBoundaries = new Map<number, UnreadBoundary[]>();
       let pending = 0;
       const start = meta.seats.length ? (meta.nextSeatIndex ?? 0) % meta.seats.length : 0;
       for (let n = 0; n < meta.seats.length; n++) {
@@ -328,29 +338,10 @@ export class AccountPoller extends DurableObject<Env> {
         if (!(await this.active(revision))) return null;
         await this.ctx.storage.put(key, res.state); // ... then advance
         pending += res.pending;
-        unreadItemKeys.set(seat.accountId, res.unreadItemKeys);
-        unreadBoundaries.set(seat.accountId, res.unreadBoundaries);
         notes.push(...res.notes.map((note) => `${seat.name}: ${note}`), ...res.failed.map((f) => `${seat.name}: thread ${f}`));
-        if (ins.added || ins.skipped) console.log(`${id} ${seat.name}: ${ins.added} item(s) added, ${ins.skipped} skipped by mute rules`);
-      }
-      if (!meta.historyCleared) {
-        // Once per sign-in stored before onetray listed only unread notifications: drop what that import
-        // brought in from read history. Only onetray's own rows change; Basecamp is only read.
-        for (const seat of meta.seats) {
-          if (!(await this.active(revision))) return null;
-          const dropped = await dropNotUnread(
-            db,
-            id,
-            `basecamp:${seat.accountId}:`,
-            unreadItemKeys.get(seat.accountId) ?? [],
-            unreadBoundaries.get(seat.accountId) ?? [],
-          );
-          if (dropped) {
-            notes.push(`${seat.name}: ${dropped} item(s) no longer unread in Basecamp cleared from the first import`);
-            console.log(`${id} ${seat.name}: ${dropped} item(s) not unread in Basecamp dropped`);
-          }
+        if (ins.added || ins.skipped || ins.reopened) {
+          console.log(`${id} ${seat.name}: ${ins.added} item(s) added, ${ins.reopened} reopened, ${ins.skipped} skipped by mute rules`);
         }
-        meta.historyCleared = true;
       }
       meta.lastReadAt = Date.now();
       meta.notes = notes;

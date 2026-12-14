@@ -240,6 +240,10 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     if (!acct) return json({ error: "no such account" }, 404);
     const stub = pollerStub(env, acct.id);
     if (verb === "read") return json({ ok: await stub.wake() });
+    if (verb === "clear-imported-history") {
+      if (acct.source !== "basecamp" || acct.status === "disconnected") return json({ error: "account is not connected" }, 409);
+      return json({ ok: true, cleared: await stub.clearImportedHistory() });
+    }
     if (verb === "disconnect") {
       await stub.disconnect();
       await markDisconnected(env.DB, acct.id);

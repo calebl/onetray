@@ -32,15 +32,6 @@ export interface SeatState {
   readAt?: string;
 }
 
-export interface UnreadBoundary {
-  threadKey: string;
-  readingKey: string;
-  overflowKey: string | null;
-  anchor: number | null;
-  count: number;
-  since: string | null;
-}
-
 export interface SeatRead {
   items: NewItem[];
   state: SeatState;
@@ -48,8 +39,6 @@ export interface SeatRead {
   /** notifications left for the next read (request budget spent or a thread read failed) */
   pending: number;
   failed: string[];
-  unreadItemKeys: string[];
-  unreadBoundaries: UnreadBoundary[];
 }
 
 /** Basecamp's own notifications, never the owner's input (basecamp-mate ignores them too). */
@@ -135,7 +124,6 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   const items: NewItem[] = [];
   const notes: string[] = [];
   const failed: string[] = [];
-  const unreadBoundaries: UnreadBoundary[] = [];
   const cache = new Map<string, ThreadPage<BcComment>>();
   let pending = 0;
 
@@ -280,15 +268,6 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       continue;
     }
     const w = parseReading(r);
-    const anchored = w.anchor !== null && w.anchor !== w.thread;
-    unreadBoundaries.push({
-      threadKey: threadKey(w, r),
-      readingKey: `reading:${r.id}:${s}`,
-      overflowKey: w.bucket && w.thread !== null ? `thread-overflow:${w.bucket}:${w.thread}:${s}` : null,
-      anchor: anchored ? w.anchor : null,
-      count: Math.max(1, r.unread_count ?? 1),
-      since: r.unread_at ?? null,
-    });
     if (prev === s) {
       next[id] = s;
       pendingReadings.delete(id);
@@ -332,7 +311,5 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     notes,
     pending,
     failed,
-    unreadItemKeys: [...new Set(items.map((item) => item.externalKey))],
-    unreadBoundaries,
   };
 }

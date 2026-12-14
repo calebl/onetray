@@ -3,10 +3,12 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   accountId,
+  clearImportedHistoryItems,
   counts,
   defer,
   drop,
   ensureOwner,
+  IMPORTED_HISTORY_REASON,
   insertItems,
   itemLedger,
   listItems,
@@ -90,8 +92,8 @@ describe("insertItems", () => {
       item("comment:21", { createdAt: "2026-12-10T09:00:00.000Z" }),
     ]);
     const r2 = await insertItems(env.DB, ACCT, "basecamp", [item("comment:21")]);
-    expect(r1).toEqual({ added: 2, skipped: 0, upgraded: 0 });
-    expect(r2).toEqual({ added: 0, skipped: 0, upgraded: 0 });
+    expect(r1).toEqual({ added: 2, skipped: 0, upgraded: 0, reopened: 0 });
+    expect(r2).toEqual({ added: 0, skipped: 0, upgraded: 0, reopened: 0 });
     expect(await ids("open")).toEqual(["comment:21", "comment:22"]);
     const links = await env.DB.prepare("SELECT kind, value FROM links WHERE item_id = ? ORDER BY kind, value").bind(await idOf("comment:21")).all();
     expect(links.results).toEqual([
@@ -112,6 +114,20 @@ describe("insertItems", () => {
   it("stores whether an item's text is an excerpt", async () => {
     await insertItems(env.DB, ACCT, "basecamp", [item("reading:23", { textIsExcerpt: true })]);
     expect(await env.DB.prepare("SELECT text_is_excerpt FROM items WHERE external_key = 'reading:23'").first()).toEqual({ text_is_excerpt: 1 });
+  });
+
+  it("reopens an item returned by sync after imported history was cleared", async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("comment:21")]);
+    expect(await clearImportedHistoryItems(env.DB, ACCT)).toBe(1);
+    expect(await ids("open")).toEqual([]);
+    const result = await insertItems(env.DB, ACCT, "basecamp", [item("comment:21")]);
+    expect(result).toEqual({ added: 0, skipped: 0, upgraded: 0, reopened: 1 });
+    expect(await ids("open")).toEqual(["comment:21"]);
+    expect((await itemLedger(env.DB, await idOf("comment:21"))).map((line) => [line.event, line.via, line.reason])).toEqual([
+      ["received", null, null],
+      ["dismissed", null, IMPORTED_HISTORY_REASON],
+      ["reopened", "source", null],
+    ]);
   });
 
   it("upgrades a stored comment to a mention, once", async () => {
@@ -166,7 +182,7 @@ describe("verbs", () => {
     expect(res).toMatchObject({ label: 'thread "Re: Launch plan"', also: 1 });
     expect(await ids("open")).toEqual(["other-thread"]);
     const later = await insertItems(env.DB, ACCT, "basecamp", [item("c")]);
-    expect(later).toEqual({ added: 0, skipped: 1, upgraded: 0 });
+    expect(later).toEqual({ added: 0, skipped: 1, upgraded: 0, reopened: 0 });
     const c = await env.DB.prepare("SELECT state, outcome FROM items WHERE external_key = 'c'").first();
     expect(c).toEqual({ state: "processed", outcome: "skipped" });
 
