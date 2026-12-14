@@ -86,7 +86,7 @@ npm install
 printf 'DEV_ALLOW_LOCAL=1\nOWNER_EMAIL=you@example.com\nTOKEN_KEY=%s\n' "$(head -c 32 /dev/urandom | base64)" > .dev.vars
 npx wrangler d1 migrations apply onetray --local
 npm run dev        # http://localhost:8787, signed in as OWNER_EMAIL without Access
-npm run check      # typecheck and tests (inside workerd; no network)
+npm run check      # typecheck; Worker tests in workerd and page tests in Node (no network)
 ```
 
 `DEV_ALLOW_LOCAL` is honoured only for requests to localhost, and `.dev.vars` is never deployed.
