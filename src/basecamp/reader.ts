@@ -39,8 +39,7 @@ export interface SeatRead {
   /** notifications left for the next read (request budget spent or a thread read failed) */
   pending: number;
   failed: string[];
-  /** the thread key of every notification Basecamp lists as unread now, whether or not it was read this time */
-  unreadThreads: string[];
+  unreadItemKeys: string[];
 }
 
 /** Basecamp's own notifications, never the owner's input (basecamp-mate ignores them too). */
@@ -98,6 +97,7 @@ export interface ReadOptions {
   agentEmails: string[];
   /** Thread reads stop when fewer requests than this remain; the rest wait for the next read. */
   reserve?: number;
+  replayUnread?: boolean;
 }
 
 function role(p: BcPerson | undefined, agents: string[]): AuthorRole {
@@ -219,20 +219,25 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     if (anchored && (r.type === "Mention" || r.section === "mentions")) mentioned.add(w.anchor!);
     let start = cursor ?? 0;
     let since: string | null = null;
-    // Entries before the first unread one were read in Basecamp, even when onetray's cursor is older.
-    if (anchored) start = Math.max(start, w.anchor! - 1);
-    else if (cursor === undefined) {
+    if (anchored && (cursor === undefined || opts.replayUnread)) start = w.anchor! - 1;
+    else if (!anchored && (cursor === undefined || opts.replayUnread)) {
+      start = 0;
       since = r.unread_at ?? state.readAt ?? null;
     }
     let page = cache.get(key);
     if (!page) {
+      const after = opts.replayUnread ? (anchored ? w.anchor! - 1 : null) : (cursor ?? (anchored ? w.anchor! - 1 : null));
       page = chat
-        ? await api.lines(seat.href, w.bucket!, w.thread!, cursor ?? (anchored ? w.anchor! - 1 : null))
+        ? await api.lines(seat.href, w.bucket!, w.thread!, after)
         : await api.comments(seat.href, w.bucket!, w.thread!);
       cache.set(key, page);
     }
     const entries = page.entries;
     const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);
+    if (opts.replayUnread && anchored && r.unread_count) {
+      const anchorIndex = entries.findIndex((c) => c.id === w.anchor);
+      if (anchorIndex >= 0) start = entries[Math.max(0, anchorIndex - r.unread_count + 1)]!.id - 1;
+    }
     const ping = r.section === "pings" || w.path === "circles";
     const out: NewItem[] = [];
     for (const c of entries) {
@@ -260,7 +265,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const id = String(r.id);
     const s = stamp(r);
     const prev = cursors[id];
-    if (r.section === "bubbles" || QUIET.has(r.type ?? "") || prev === s) {
+    if (r.section === "bubbles" || QUIET.has(r.type ?? "") || (!opts.replayUnread && prev === s)) {
       next[id] = s;
       pendingReadings.delete(id);
       continue;
@@ -304,6 +309,6 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     notes,
     pending,
     failed,
-    unreadThreads: [...new Set(readings.map((r) => threadKey(parseReading(r), r)))],
+    unreadItemKeys: [...new Set(items.map((item) => item.externalKey))],
   };
 }

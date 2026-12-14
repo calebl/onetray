@@ -32,6 +32,7 @@ export function note(
     who?: BcPerson;
     at?: string;
     unread?: boolean;
+    unreadCount?: number;
     title?: string;
     excerpt?: string;
   } = {},
@@ -56,7 +57,7 @@ export function note(
     unread_at: at,
     updated_at: unread ? at : new Date(Date.parse(at) + 60_000).toISOString(),
     read_at: unread ? null : new Date(Date.parse(at) + 60_000).toISOString(),
-    unread_count: unread ? 1 : null,
+    unread_count: unread ? (o.unreadCount ?? 1) : null,
     readable_identifier: gid(anchor ?? thread),
     app_url: app,
     subscription_url: `${HREF}/buckets/${bucket}/recordings/${thread}/subscription.json`,

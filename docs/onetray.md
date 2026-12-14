@@ -146,9 +146,9 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
 - **Unchanged** notifications read nothing more.
 - **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
   Ping) runs one bounded read of that thread, and each fetched new comment or line becomes its own item. Each
-  thread keeps its own cursor (the newest comment or line id read there). A thread read never
-  starts before the notification's first unread entry (its `readable_identifier`); a thread's
-  first read for a notification that names none starts at when it became unread (with
+  thread keeps its own cursor (the newest comment or line id read there). A thread's first read
+  starts at the notification's unread entry (its `readable_identifier`); later reads start at the
+  saved thread cursor. A first read for a notification that names no entry starts at when it became unread (with
   basecamp-mate's 60-second slack). The owner's own comments
   and lines are read past and never listed.
 - **Mentions.** A comment or line that @mentions the owner, or one a mention notification names,
@@ -166,9 +166,9 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
   once as itself, so an unread notification is never lost.
 - **Clean-up of the earlier history import.** An earlier version listed read notifications from
   the account's history. On the first full read after upgrading, a sign-in stored by that version
-  drops each of its open items whose thread Basecamp no longer lists as unread, once, by appending
-  a `dismissed` ledger line with the reason "not unread in Basecamp: cleared from the first
-  import"; Undo brings any of them back. Deferred and processed items are left as they are, and
+  replays the current unread notifications and drops each other open item from that seat, once, by
+  appending a `dismissed` ledger line with the reason "not unread in Basecamp: cleared from the
+  first import"; Undo brings any of them back. Deferred and processed items are left as they are, and
   nothing is written to Basecamp. Sign-ins made by this version skip the clean-up.
 - **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").

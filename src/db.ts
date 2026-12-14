@@ -340,21 +340,21 @@ export async function drop(db: D1Database, id: number, reason: string | null, no
 export const NOT_UNREAD_REASON = "not unread in Basecamp: cleared from the first import";
 
 /**
- * One-time clean-up of the history an earlier version imported: drop each open item of one Basecamp seat in
- * this account whose thread Basecamp no longer lists as unread. Ledger lines are appended (`dismissed`), never
- * edited, so Undo brings any of them back. Deferred and processed items are left as the owner set them.
+ * One-time clean-up of the history an earlier version imported: drop each open item of one Basecamp seat that
+ * is not represented by a currently unread item. Ledger lines are appended (`dismissed`), never edited, so
+ * Undo brings any of them back. Deferred and processed items are left as the owner set them.
  */
 export async function dropNotUnread(
   db: D1Database,
   accountId: string,
   threadPrefix: string,
-  unreadThreads: string[],
+  unreadItemKeys: string[],
   now = nowIso(),
 ): Promise<number> {
-  const keep = unreadThreads.length ? `AND thread_key NOT IN (SELECT value FROM json_each(?))` : "";
+  const keep = unreadItemKeys.length ? `AND external_key NOT IN (SELECT value FROM json_each(?))` : "";
   const eligible = `user_id = ? AND account_id = ? AND state = 'open' AND substr(thread_key, 1, ?) = ? ${keep}`;
   const binds: unknown[] = [OWNER_ID, accountId, threadPrefix.length, threadPrefix];
-  if (unreadThreads.length) binds.push(JSON.stringify(unreadThreads));
+  if (unreadItemKeys.length) binds.push(JSON.stringify(unreadItemKeys));
   const res = await db.batch([
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, reason, at) SELECT user_id, id, 'dismissed', ?, ? FROM items WHERE ${eligible}`)

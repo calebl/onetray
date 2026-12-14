@@ -713,14 +713,19 @@ describe("only unread notifications reach the tray", () => {
   });
 
   it("clears open items a pre-fix sign-in imported from read history, once, through the ledger", async () => {
-    bc.unreads = [note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
+    bc.unreads = [
+      note(3, { type: "Assignment", thread: 30, title: "Ship the deck" }),
+      note(6, { type: "Bulletin", thread: 60, title: "Basecamp bulletin" }),
+    ];
     await signIn();
     await asPreFixSignIn();
     await insertItems(env.DB, ACCOUNT_ID, "basecamp", [
       historyItem("reading:1:old", 10),
       historyItem("reading:2:old", 20),
       historyItem("reading:4:old", 40),
-      historyItem("reading:3:still-unread", 30),
+      historyItem("reading:3:old-same-thread", 30),
+      historyItem("comment:29", 30),
+      historyItem("reading:6:ignored", 60),
     ]);
     const deferred = (await itemState("reading:2:old"))!;
     expect((await call(`/api/items/${deferred.id}/defer`, { method: "POST", body: JSON.stringify({ until: new Date(Date.now() + 86400000).toISOString() }) })).status).toBe(200);
@@ -733,9 +738,11 @@ describe("only unread notifications reach the tray", () => {
     expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
     expect(await itemState("reading:2:old")).toMatchObject({ state: "deferred" }); // the owner's choice stands
     expect(await itemState("reading:4:old")).toMatchObject({ state: "processed", outcome: "done" });
-    expect(await itemState("reading:3:still-unread")).toMatchObject({ state: "open" });
+    expect(await itemState("reading:3:old-same-thread")).toMatchObject({ state: "processed", outcome: "dismissed" });
+    expect(await itemState("comment:29")).toMatchObject({ state: "processed", outcome: "dismissed" });
+    expect(await itemState("reading:6:ignored")).toMatchObject({ state: "processed", outcome: "dismissed" });
     const fresh = (await (await call("/api/items?view=open")).json()) as { items: Array<{ title: string }> };
-    expect(fresh.items.map((i) => i.title).sort()).toEqual(["Ship the deck", "old reading:3:still-unread"]);
+    expect(fresh.items.map((i) => i.title)).toEqual(["Ship the deck"]);
     const dropped = (await itemState("reading:1:old"))!;
     const detail = (await (await call(`/api/items/${dropped.id}`)).json()) as { ledger: Array<{ event: string; reason: string | null }> };
     expect(detail.ledger.map((l) => [l.event, l.reason])).toEqual([

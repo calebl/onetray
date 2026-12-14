@@ -6,7 +6,7 @@
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import { BasecampApi, retryAfterSeconds } from "../src/basecamp/api";
-import { parseReading, readSeat, type Seat, type SeatState } from "../src/basecamp/reader";
+import { parseReading, readSeat, type ReadOptions, type Seat, type SeatState } from "../src/basecamp/reader";
 import type { BcReading } from "../src/basecamp/types";
 import { htmlToText } from "../src/util";
 import { ACCOUNT, AGENT, APP, CLIENT, comment, FakeBasecamp, HREF, JANE, line, MENTION_OWNER, note, OWNER, PROJECT } from "./fake-basecamp";
@@ -17,9 +17,9 @@ const opts = { agentEmails: ["agent@example.com"] };
 let bc: FakeBasecamp;
 let state: SeatState;
 
-async function read(budget = 40) {
+async function read(budget = 40, extra: Partial<ReadOptions> = {}) {
   const api = new BasecampApi("tok", "onetray-test (test@example.com)", budget, bc.fetch);
-  const r = await readSeat(api, seat, state, opts);
+  const r = await readSeat(api, seat, state, { ...opts, ...extra });
   state = r.state;
   return r;
 }
@@ -81,7 +81,7 @@ describe("the first read", () => {
     expect(threadCalls()).toHaveLength(1); // the read notification's thread is not read
     expect(state.readings).toEqual({ "2": "2026-12-10T10:00:01.000Z", "3": "2026-12-10T10:00:01.000Z" });
     expect(state.threads).toEqual({ [`${PROJECT}:20`]: 24 });
-    expect(r.unreadThreads).toEqual([`basecamp:${ACCOUNT}:${PROJECT}:20`, `basecamp:${ACCOUNT}:${PROJECT}:30`]);
+    expect(r.unreadItemKeys).toEqual(["comment:22", "comment:24", "reading:3:2026-12-10T10:00:01.000Z"]);
   });
 
   it("never lists the account's read history, though Basecamp keeps unread_at on read notifications", async () => {
@@ -94,7 +94,7 @@ describe("the first read", () => {
     let r = await read();
     expect(r.items).toEqual([]);
     expect(threadCalls()).toEqual([]);
-    expect(r.unreadThreads).toEqual([]);
+    expect(r.unreadItemKeys).toEqual([]);
     r = await read(); // and not on any later read either
     expect(r.items).toEqual([]);
     expect(threadCalls()).toEqual([]);
@@ -125,6 +125,12 @@ describe("later reads", () => {
     expect(threadCalls()).toEqual([]);
   });
 
+  it("replays an unchanged unread notification for cleanup inventory", async () => {
+    const r = await read(40, { replayUnread: true });
+    expect(r.unreadItemKeys).toEqual(["comment:21"]);
+    expect(threadCalls()).toHaveLength(1);
+  });
+
   it("list only the new comments when the notification moves", async () => {
     bc.unreads = [note(2, { thread: 20, anchor: 21, at: "2026-12-10T11:00:00.000Z" })];
     bc.setComments(20, [comment(21, { parent: 20 }), comment(25, { parent: 20, who: CLIENT }), comment(26, { parent: 20, who: AGENT })]);
@@ -134,6 +140,16 @@ describe("later reads", () => {
       ["comment:26", "agent"],
     ]);
     expect(state.threads![`${PROJECT}:20`]).toBe(26);
+  });
+
+  it("uses the saved cursor when a changed notification anchors its newest unread comment", async () => {
+    state.threads![`${PROJECT}:20`] = 21;
+    bc.unreads = [note(2, { thread: 20, anchor: 23, unreadCount: 2, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(22, { parent: 20 }), comment(23, { parent: 20 })]);
+    let r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22", "comment:23"]);
+    r = await read(40, { replayUnread: true });
+    expect(r.unreadItemKeys).toEqual(["comment:22", "comment:23"]);
   });
 
   it("a mention notification names a comment already listed: the same key, now a mention", async () => {
@@ -199,6 +215,9 @@ describe("chats and Pings", () => {
       ["line:102", "chat", "Campfire"],
       ["line:104", "chat", "Campfire"],
     ]);
+    bc.calls = [];
+    const replay = await read(40, { replayUnread: true });
+    expect(replay.unreadItemKeys).toEqual(["line:102", "line:104"]);
     bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 105, path: "chats", section: "chats", at: "2026-12-10T11:00:00.000Z" })];
     bc.setLines(77, [101, 102, 103, 104, 105, 106, 107].map((id) => line(id)));
     bc.pageSize = 2;
@@ -306,7 +325,7 @@ describe("limits and edges", () => {
     expect(Object.keys(state.readings!)).toHaveLength(2);
     expect(state.readAt).toEqual(expect.any(String));
     expect(state.pendingReadings).toEqual(["3", "4"]);
-    expect(r.unreadThreads).toHaveLength(4); // the pending ones count as unread too
+    expect(r.unreadItemKeys).toHaveLength(2);
     r = await read(40);
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:31", "comment:41"]);
     expect(state.pendingReadings).toBeUndefined();
