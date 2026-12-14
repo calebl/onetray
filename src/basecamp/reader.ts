@@ -222,13 +222,14 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       if (anchored) start = w.anchor! - 1;
       else since = r.unread_at ?? state.readAt ?? null;
     }
-    let page = cache.get(key);
+    const after = cursor ?? (anchored && (r.unread_count ?? 1) === 1 ? w.anchor! - 1 : null);
+    const cacheKey = chat ? `${key}:lines:${after ?? "all"}` : `${key}:comments`;
+    let page = cache.get(cacheKey);
     if (!page) {
-      const after = cursor ?? (anchored && (r.unread_count ?? 1) === 1 ? w.anchor! - 1 : null);
       page = chat
         ? await api.lines(seat.href, w.bucket!, w.thread!, after)
         : await api.comments(seat.href, w.bucket!, w.thread!);
-      cache.set(key, page);
+      cache.set(cacheKey, page);
     }
     const entries = page.entries;
     const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);

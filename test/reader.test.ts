@@ -258,6 +258,32 @@ describe("chats and Pings", () => {
     expect(r.items.map((i) => i.externalKey)).toEqual(["line:102", "line:103"]);
   });
 
+  it("fetches a separate range for a first-read sibling chat notification", async () => {
+    bc.pageSize = 2;
+    state = {
+      readings: { "5": "2026-12-10T10:00:00.000Z" },
+      threads: { [`${PROJECT}:77`]: 200 },
+      readAt: "2026-12-10T10:00:00.000Z",
+    };
+    bc.unreads = [
+      note(5, { type: "Chat", thread: 77, anchor: 250, path: "chats", section: "chats", at: "2026-12-10T11:00:00.000Z" }),
+      note(6, { type: "Chat", thread: 77, anchor: 150, path: "chats", section: "chats", at: "2026-12-10T12:00:00.000Z" }),
+    ];
+    bc.setLines(77, [150, 175, 200, 225, 250].map((id) => line(id)));
+
+    const r = await read();
+
+    expect(r.items.map((i) => i.externalKey)).toEqual([
+      "line:225",
+      "line:250",
+      "line:150",
+      "line:175",
+      "line:200",
+      "line:225",
+      "line:250",
+    ]);
+  });
+
   it("reads every page of an unanchored unread chat", async () => {
     bc.pageSize = 2;
     bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: null, path: "chats", section: "chats", title: "Campfire", at: "2026-12-10T10:00:00.000Z" })];
