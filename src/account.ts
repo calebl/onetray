@@ -133,7 +133,8 @@ export class AccountPoller extends DurableObject<Env> {
   }
 
   /** A new access token from the refresh token, with the Basecamp app the account's user entered on the Accounts page. */
-  private async refresh(meta: Meta, grant: Grant): Promise<Grant> {
+  private async refresh(meta: Meta, grant: Grant, revision: number): Promise<Grant | null> {
+    if (!(await this.identityContext(meta, revision))) return null;
     const app = await basecampApp(this.env, userOfAccount(meta.accountId));
     if (!app) throw new Error("the Basecamp app is not set up on the Accounts page");
     return this.saveGrant(await refreshToken(this.env, app, grant.refresh!), grant.refresh);
@@ -311,8 +312,9 @@ export class AccountPoller extends DurableObject<Env> {
     }
     try {
       if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) {
-        grant = await this.refresh(meta, grant);
-        if (!(await this.active(revision))) return null;
+        const refreshed = await this.refresh(meta, grant, revision);
+        if (!refreshed || !(await this.active(revision))) return null;
+        grant = refreshed;
         meta.checkedAt = 0; // a new token: check who it is now
       }
       const api = new BasecampApi(grant.access, this.env.USER_AGENT, READ_BUDGET);
@@ -357,8 +359,7 @@ export class AccountPoller extends DurableObject<Env> {
       if (e instanceof BasecampError && e.status === 401) {
         if (grant.refresh && !meta.lastCause?.startsWith("401")) {
           try {
-            await this.refresh(meta, grant);
-            if (!(await this.active(revision))) return null;
+            if (!(await this.refresh(meta, grant, revision)) || !(await this.active(revision))) return null;
             meta.checkedAt = 0;
             return this.fail(meta, "error", "401: token refreshed, reading again", 2000, revision);
           } catch (refreshError) {
@@ -380,7 +381,7 @@ export class AccountPoller extends DurableObject<Env> {
     }
   }
 
-  private async verifyIdentity(meta: Meta, api: BasecampApi, force: boolean, revision: number): Promise<string[] | null> {
+  private async identityContext(meta: Meta, revision: number): Promise<{ expected: string; agents: string[] } | null> {
     const userId = userOfAccount(meta.accountId);
     const [expected, agents] = await Promise.all([userEmail(this.env.DB, userId), agentEmails(this.env, userId)]);
     if (!(await this.active(revision))) return null;
@@ -392,6 +393,13 @@ export class AccountPoller extends DurableObject<Env> {
       await this.halt(meta, `this sign-in must belong to ${expected}; sign in again`, revision);
       return null;
     }
+    return { expected, agents };
+  }
+
+  private async verifyIdentity(meta: Meta, api: BasecampApi, force: boolean, revision: number): Promise<string[] | null> {
+    const identity = await this.identityContext(meta, revision);
+    if (!identity) return null;
+    const { expected, agents } = identity;
     if (force || Date.now() - meta.checkedAt > IDENTITY_EVERY_MS) {
       const auth = await api.authorization();
       if (!(await this.active(revision))) return null;
@@ -448,8 +456,9 @@ export class AccountPoller extends DurableObject<Env> {
       if (!meta || meta.halted || !(await this.active(revision))) throw new Error("account is not connected");
       let grant = await this.grant();
       if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) {
-        grant = await this.refresh(meta, grant);
-        if (!(await this.active(revision))) throw new Error("account is not connected");
+        const refreshed = await this.refresh(meta, grant, revision);
+        if (!refreshed || !(await this.active(revision))) throw new Error("account needs sign in again");
+        grant = refreshed;
       }
       const api = new BasecampApi(grant.access, this.env.USER_AGENT, WEBHOOK_BUDGET);
       if (!(await this.verifyIdentity(meta, api, true, revision))) throw new Error("account needs sign in again");

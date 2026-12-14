@@ -8,6 +8,7 @@ import { createScheduledController, runDurableObjectAlarm, runInDurableObject, S
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pollerStub, type AccountPoller } from "../src/account";
+import { seal, unseal } from "../src/crypto";
 import { insertItems, upsertAccount } from "../src/db";
 import worker from "../src/index";
 import type { NewItem } from "../src/items";
@@ -294,9 +295,17 @@ describe("pollers act only for the user their account id names", () => {
       expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`).bind(B.userId).first<{ n: number }>())!.n, table).toBeGreaterThan(0);
     }
 
+    await runInDurableObject(stub(B), async (_o: AccountPoller, state) => {
+      const stored = await state.storage.get<string>("grant");
+      const grant = JSON.parse(await unseal(env.TOKEN_KEY, stored!)) as { expiresAt: number };
+      grant.expiresAt = Date.now();
+      await state.storage.put("grant", await seal(env.TOKEN_KEY, JSON.stringify(grant)));
+    });
     await removeUser(B);
     bc.unreads = [...bc.unreads, note(3, { type: "Assignment", thread: 30, at: "2026-12-10T10:05:00.000Z" })];
+    const tokenCalls = bc.tokenCalls.length;
     await runDurableObjectAlarm(stub(B));
+    expect(bc.tokenCalls).toHaveLength(tokenCalls);
     expect((await stub(B).status()).halted).toMatch(/no longer exists/);
     expect(await runDurableObjectAlarm(stub(B))).toBe(false);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id = ?").bind(B.userId).first<{ n: number }>())!.n).toBe(0);
