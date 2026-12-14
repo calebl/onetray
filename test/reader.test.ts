@@ -6,7 +6,7 @@
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import { BasecampApi, retryAfterSeconds } from "../src/basecamp/api";
-import { parseReading, readSeat, type ReadOptions, type Seat, type SeatState } from "../src/basecamp/reader";
+import { parseReading, readSeat, type Seat, type SeatState } from "../src/basecamp/reader";
 import type { BcReading } from "../src/basecamp/types";
 import { htmlToText } from "../src/util";
 import { ACCOUNT, AGENT, APP, CLIENT, comment, FakeBasecamp, HREF, JANE, line, MENTION_OWNER, note, OWNER, PROJECT } from "./fake-basecamp";
@@ -17,9 +17,9 @@ const opts = { agentEmails: ["agent@example.com"] };
 let bc: FakeBasecamp;
 let state: SeatState;
 
-async function read(budget = 40, extra: Partial<ReadOptions> = {}) {
+async function read(budget = 40) {
   const api = new BasecampApi("tok", "onetray-test (test@example.com)", budget, bc.fetch);
-  const r = await readSeat(api, seat, state, { ...opts, ...extra });
+  const r = await readSeat(api, seat, state, opts);
   state = r.state;
   return r;
 }
@@ -100,6 +100,13 @@ describe("the first read", () => {
     expect(threadCalls()).toEqual([]);
   });
 
+  it("uses unread_count before the anchor on a first comment read", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 23, unreadCount: 2 })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(22, { parent: 20 }), comment(23, { parent: 20 })]);
+    const r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22", "comment:23"]);
+  });
+
   it("starts at when the notification became unread when it names no comment", async () => {
     bc.unreads = [note(2, { thread: 20, anchor: null, at: "2026-12-10T10:00:00.000Z" })];
     bc.setComments(20, [
@@ -125,12 +132,6 @@ describe("later reads", () => {
     expect(threadCalls()).toEqual([]);
   });
 
-  it("replays an unchanged unread notification for cleanup inventory", async () => {
-    const r = await read(40, { replayUnread: true });
-    expect(r.unreadItemKeys).toEqual(["comment:21"]);
-    expect(threadCalls()).toHaveLength(1);
-  });
-
   it("list only the new comments when the notification moves", async () => {
     bc.unreads = [note(2, { thread: 20, anchor: 21, at: "2026-12-10T11:00:00.000Z" })];
     bc.setComments(20, [comment(21, { parent: 20 }), comment(25, { parent: 20, who: CLIENT }), comment(26, { parent: 20, who: AGENT })]);
@@ -146,10 +147,8 @@ describe("later reads", () => {
     state.threads![`${PROJECT}:20`] = 21;
     bc.unreads = [note(2, { thread: 20, anchor: 23, unreadCount: 2, at: "2026-12-10T11:00:00.000Z" })];
     bc.setComments(20, [comment(21, { parent: 20 }), comment(22, { parent: 20 }), comment(23, { parent: 20 })]);
-    let r = await read();
+    const r = await read();
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22", "comment:23"]);
-    r = await read(40, { replayUnread: true });
-    expect(r.unreadItemKeys).toEqual(["comment:22", "comment:23"]);
   });
 
   it("a mention notification names a comment already listed: the same key, now a mention", async () => {
@@ -215,9 +214,6 @@ describe("chats and Pings", () => {
       ["line:102", "chat", "Campfire"],
       ["line:104", "chat", "Campfire"],
     ]);
-    bc.calls = [];
-    const replay = await read(40, { replayUnread: true });
-    expect(replay.unreadItemKeys).toEqual(["line:102", "line:104"]);
     bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 105, path: "chats", section: "chats", at: "2026-12-10T11:00:00.000Z" })];
     bc.setLines(77, [101, 102, 103, 104, 105, 106, 107].map((id) => line(id)));
     bc.pageSize = 2;
@@ -225,6 +221,14 @@ describe("chats and Pings", () => {
     r = await read();
     expect(r.items.map((i) => i.externalKey)).toEqual(["line:105", "line:106", "line:107"]);
     expect(threadCalls()).toHaveLength(2); // page 1 (107, 106), then page 2 (105, 104) reaches the cursor
+  });
+
+  it("uses unread_count before the anchor on a first chat read", async () => {
+    bc.pageSize = 1;
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 103, unreadCount: 2, path: "chats", section: "chats" })];
+    bc.setLines(77, [line(101), line(102), line(103)]);
+    const r = await read();
+    expect(r.items.map((i) => i.externalKey)).toEqual(["line:102", "line:103"]);
   });
 
   it("reads every page of an unanchored unread chat", async () => {

@@ -763,6 +763,23 @@ describe("only unread notifications reach the tray", () => {
     expect(await runInDurableObject(stub(), async (_o: AccountPoller, state) => (await state.storage.get<Meta>("meta"))!.historyCleared)).toBe(true);
   });
 
+  it("finishes cleanup without replaying unread threads past the request budget", async () => {
+    bc.unreads = Array.from({ length: 45 }, (_, i) => note(i + 1, { thread: (i + 1) * 10, anchor: (i + 1) * 10 + 1 }));
+    for (let i = 1; i <= 45; i++) bc.setComments(i * 10, [comment(i * 10 + 1, { parent: i * 10 })]);
+    await signIn();
+    await asPreFixSignIn();
+    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [historyItem("comment:449", 450), historyItem("comment:451", 450)]);
+
+    await runDurableObjectAlarm(stub());
+
+    expect(await itemState("comment:449")).toMatchObject({ state: "processed", outcome: "dismissed" });
+    expect(await itemState("comment:451")).toMatchObject({ state: "open" });
+    expect(await runInDurableObject(stub(), async (_o: AccountPoller, state) => (await state.storage.get<Meta>("meta"))!.historyCleared)).toBe(true);
+    const firstThreadCalls = bc.calls.filter((call) => call.includes("/recordings/10/comments.json")).length;
+    await runDurableObjectAlarm(stub());
+    expect(bc.calls.filter((call) => call.includes("/recordings/10/comments.json"))).toHaveLength(firstThreadCalls);
+  });
+
   it("does not clear anything for a sign-in made by this version", async () => {
     bc.unreads = [];
     await signIn();

@@ -4,7 +4,7 @@
  */
 import { OWNER_ID } from "./env";
 import { extractLinks, type NewItem } from "./items";
-import { nowIso } from "./util";
+import { history, nowIso } from "./util";
 
 export type View = "open" | "deferred" | "processed";
 export type MuteScope = "thread" | "sender" | "container";
@@ -349,17 +349,36 @@ export async function dropNotUnread(
   accountId: string,
   threadPrefix: string,
   unreadItemKeys: string[],
+  unreadBoundaries: Array<{ threadKey: string; readingKey: string; overflowKey: string | null; anchor: number | null; count: number; since: string | null }>,
   now = nowIso(),
 ): Promise<number> {
-  const keep = unreadItemKeys.length ? `AND external_key NOT IN (SELECT value FROM json_each(?))` : "";
-  const eligible = `user_id = ? AND account_id = ? AND state = 'open' AND substr(thread_key, 1, ?) = ? ${keep}`;
-  const binds: unknown[] = [OWNER_ID, accountId, threadPrefix.length, threadPrefix];
-  if (unreadItemKeys.length) binds.push(JSON.stringify(unreadItemKeys));
+  const rows = await db
+    .prepare("SELECT id, external_key, thread_key, created_at FROM items WHERE user_id = ? AND account_id = ? AND state = 'open' AND substr(thread_key, 1, ?) = ?")
+    .bind(OWNER_ID, accountId, threadPrefix.length, threadPrefix)
+    .all<{ id: number; external_key: string; thread_key: string; created_at: string }>();
+  const keep = new Set(unreadItemKeys);
+  for (const boundary of unreadBoundaries) {
+    keep.add(boundary.readingKey);
+    if (boundary.overflowKey) keep.add(boundary.overflowKey);
+    const entries = rows.results
+      .map((row) => ({ row, id: /^(?:comment|line):(\d+)$/.exec(row.external_key)?.[1] }))
+      .filter((entry) => entry.row.thread_key === boundary.threadKey && entry.id !== undefined);
+    for (const entry of entries) {
+      if (!history(entry.row.created_at, boundary.since)) keep.add(entry.row.external_key);
+    }
+    if (boundary.anchor === null) continue;
+    const anchored = entries.filter((entry) => Number(entry.id) <= boundary.anchor!).sort((a, b) => Number(b.id) - Number(a.id));
+    for (const entry of anchored.slice(0, boundary.count)) keep.add(entry.row.external_key);
+  }
+  const dropIds = rows.results.filter((row) => !keep.has(row.external_key)).map((row) => row.id);
+  if (dropIds.length === 0) return 0;
+  const eligible = "user_id = ? AND id IN (SELECT value FROM json_each(?))";
+  const ids = JSON.stringify(dropIds);
   const res = await db.batch([
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, reason, at) SELECT user_id, id, 'dismissed', ?, ? FROM items WHERE ${eligible}`)
-      .bind(NOT_UNREAD_REASON, now, ...binds),
-    db.prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, ...binds),
+      .bind(NOT_UNREAD_REASON, now, OWNER_ID, ids),
+    db.prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, OWNER_ID, ids),
   ]);
   return res[1]?.meta.changes ?? 0;
 }
