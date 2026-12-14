@@ -241,7 +241,9 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     const stub = pollerStub(env, acct.id);
     if (verb === "read") return json({ ok: await stub.wake() });
     if (verb === "clear-imported-history") {
-      if (acct.source !== "basecamp" || acct.status === "disconnected") return json({ error: "account is not connected" }, 409);
+      if (acct.source !== "basecamp" || acct.status === "disconnected" || acct.status === "reauth") return json({ error: "account is not polling" }, 409);
+      const status = await stub.status();
+      if (!status.connected || status.halted) return json({ error: "account is not polling" }, 409);
       return json({ ok: true, cleared: await stub.clearImportedHistory() });
     }
     if (verb === "disconnect") {

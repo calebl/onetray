@@ -125,8 +125,20 @@ describe("insertItems", () => {
     expect(await ids("open")).toEqual(["comment:21"]);
     expect((await itemLedger(env.DB, await idOf("comment:21"))).map((line) => [line.event, line.via, line.reason])).toEqual([
       ["received", null, null],
-      ["dismissed", null, IMPORTED_HISTORY_REASON],
+      ["dismissed", "clear-history", IMPORTED_HISTORY_REASON],
       ["reopened", "source", null],
+    ]);
+  });
+
+  it("does not reopen a manual Drop that uses the clear-history display reason", async () => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("comment:22")]);
+    await drop(env.DB, await idOf("comment:22"), IMPORTED_HISTORY_REASON);
+    const result = await insertItems(env.DB, ACCT, "basecamp", [item("comment:22", { kind: "mention", kindLabel: "mentioned you" })]);
+    expect(result).toEqual({ added: 0, skipped: 0, upgraded: 1, reopened: 0 });
+    expect(await ids("open")).toEqual([]);
+    expect((await itemLedger(env.DB, await idOf("comment:22"))).map((line) => [line.event, line.via])).toEqual([
+      ["received", null],
+      ["dismissed", null],
     ]);
   });
 

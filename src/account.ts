@@ -45,7 +45,6 @@ export interface Meta {
   notes: string[];
   webhooks: Record<string, number | null>;
   nextSeatIndex: number;
-  historyClearAvailable?: boolean;
 }
 
 export interface ConnectInput {
@@ -83,7 +82,6 @@ export interface PollerStatus {
   notes: string[];
   nextReadAt: string | null;
   webhooks: number;
-  historyClearAvailable: boolean;
 }
 
 export class AccountPoller extends DurableObject<Env> {
@@ -188,7 +186,6 @@ export class AccountPoller extends DurableObject<Env> {
           notes: [],
           webhooks: old?.webhooks ?? {},
           nextSeatIndex: old?.nextSeatIndex ?? 0,
-          historyClearAvailable: old?.historyClearAvailable ?? true,
         };
         await storage.put("grant", current.grant);
         await storage.put("meta", meta);
@@ -259,7 +256,6 @@ export class AccountPoller extends DurableObject<Env> {
         notes: meta?.notes ?? [],
         nextReadAt: at ? new Date(at).toISOString() : null,
         webhooks: Object.values(meta?.webhooks ?? {}).filter((id) => id !== null).length,
-        historyClearAvailable: meta?.historyClearAvailable ?? true,
       };
     });
   }
@@ -268,11 +264,9 @@ export class AccountPoller extends DurableObject<Env> {
     return this.serialize(async () => {
       const meta = await this.meta();
       if (!meta || !(await this.ctx.storage.get<string>("grant"))) throw new VerbError("account is not connected", 409);
-      if (meta.historyClearAvailable === false) throw new VerbError("imported history was already cleared", 409);
+      if (meta.halted) throw new VerbError("account is not polling", 409);
       const cleared = await clearImportedHistoryItems(this.env.DB, meta.accountId);
       for (const seat of meta.seats) await this.ctx.storage.delete(`seat:${seat.accountId}`);
-      meta.historyClearAvailable = false;
-      await this.ctx.storage.put("meta", meta);
       await this.ctx.storage.setAlarm(Date.now() + 1000);
       return cleared;
     });

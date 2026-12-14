@@ -166,10 +166,10 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
 - **An unread notification whose thread shows nothing new** (a removed comment) is still listed
   once as itself, so an unread notification is never lost.
 - **Clear an earlier history import.** An earlier version could list read notifications from the
-  account's history. The connected account card offers **Clear imported history** once: after confirmation,
-  every Open item stored for that sign-in moves to Processed with an appended `dismissed` ledger line.
+  account's history. While a connected account is polling, its card offers **Clear imported history** behind
+  a confirmation step. Every Open item stored for that sign-in moves to Processed with an appended `dismissed` ledger line.
   Deferred and already-processed items stay as the owner set them, Undo still works, and nothing is written
-  to Basecamp. The action resets that sign-in's cursors, so its next unread-only sync reopens only items that
+  to Basecamp. The action can be run again later. It resets that sign-in's cursors, so its next unread-only sync reopens only items that
   Basecamp currently lists as unread, with an appended `reopened` ledger line.
 - **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
@@ -232,9 +232,8 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification
-cursors and thread cursors per seat, the round-robin seat resume point, whether the one-time
-Clear imported history action is still available, and each project's registered webhook id or
-polling-only classification.
+cursors and thread cursors per seat, the round-robin seat resume point, and each project's
+registered webhook id or polling-only classification.
 
 ## Hosting
 

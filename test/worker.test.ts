@@ -704,6 +704,13 @@ describe("only unread notifications reach the tray", () => {
     expect(data.items.map((i) => i.title)).toEqual(["Ship the deck"]);
   });
 
+  it("refuses imported-history clearing when the account is not polling", async () => {
+    await signIn();
+    await stub().disconnect();
+    const response = await call(`/api/accounts/${ACCOUNT_ID}/clear-imported-history`, { method: "POST", body: "{}" });
+    expect(response.status).toBe(409);
+  });
+
   it("clears imported history through the account action and reopens only current unread items", async () => {
     bc.unreads = [
       note(3, { type: "Assignment", thread: 30, title: "Ship the deck" }),
@@ -723,8 +730,6 @@ describe("only unread notifications reach the tray", () => {
     expect((await call(`/api/items/${done.id}/done`, { method: "POST", body: "{}" })).status).toBe(200);
     bc.calls = [];
 
-    const before = (await (await call("/api/accounts")).json()) as { accounts: Array<{ poller: { historyClearAvailable: boolean } }> };
-    expect(before.accounts[0]!.poller.historyClearAvailable).toBe(true);
     const cleared = await call(`/api/accounts/${ACCOUNT_ID}/clear-imported-history`, { method: "POST", body: "{}" });
     expect(cleared.status).toBe(200);
     expect(await cleared.json()).toEqual({ ok: true, cleared: 3 });
@@ -743,14 +748,20 @@ describe("only unread notifications reach the tray", () => {
     const currentDetail = (await (await call(`/api/items/${current.id}`)).json()) as { ledger: Array<{ event: string; via: string | null; reason: string | null }> };
     expect(currentDetail.ledger.map((line) => [line.event, line.via, line.reason])).toEqual([
       ["received", null, null],
-      ["dismissed", null, IMPORTED_HISTORY_REASON],
+      ["dismissed", "clear-history", IMPORTED_HISTORY_REASON],
       ["reopened", "source", null],
     ]);
     const old = (await itemState("reading:1:old"))!;
     expect((await call(`/api/items/${old.id}/undo`, { method: "POST", body: "{}" })).status).toBe(200);
     expect(await itemState("reading:1:old")).toMatchObject({ state: "open", outcome: null });
-    const after = (await (await call("/api/accounts")).json()) as { accounts: Array<{ poller: { historyClearAvailable: boolean } }> };
-    expect(after.accounts[0]!.poller.historyClearAvailable).toBe(false);
+
+    const again = await call(`/api/accounts/${ACCOUNT_ID}/clear-imported-history`, { method: "POST", body: "{}" });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ ok: true, cleared: 3 });
+    await runDurableObjectAlarm(stub());
+    expect(await itemState("reading:3:2026-12-10T10:00:01.000Z")).toMatchObject({ state: "open", outcome: null });
+    expect(await itemState("comment:41")).toMatchObject({ state: "open", outcome: null });
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
   });
 });
 

@@ -137,6 +137,7 @@ export interface InsertResult {
 }
 
 export const IMPORTED_HISTORY_REASON = "cleared imported Basecamp history";
+export const IMPORTED_HISTORY_VIA = "clear-history";
 
 /**
  * Add a read's items in one transaction. An item already stored (same account and key) is not added again;
@@ -159,11 +160,11 @@ export async function insertItems(db: D1Database, accountId: string, source: str
       .prepare(
         `SELECT i.external_key, i.kind, EXISTS (
            SELECT 1 FROM ledger l WHERE l.item_id = i.id AND l.id = (SELECT MAX(last.id) FROM ledger last WHERE last.item_id = i.id)
-             AND l.event = 'dismissed' AND l.reason = ?
+             AND l.event = 'dismissed' AND l.via = ?
          ) AS cleared
          FROM items i WHERE i.account_id = ? AND i.external_key IN (${chunk.map(() => "?").join(",")})`,
       )
-      .bind(IMPORTED_HISTORY_REASON, accountId, ...chunk)
+      .bind(IMPORTED_HISTORY_VIA, accountId, ...chunk)
       .all<{ external_key: string; kind: string; cleared: number }>();
     for (const row of r.results) existing.set(row.external_key, { kind: row.kind, cleared: !!row.cleared });
   }
@@ -356,8 +357,8 @@ export async function clearImportedHistoryItems(db: D1Database, accountId: strin
   const eligible = "user_id = ? AND account_id = ? AND source = 'basecamp' AND state = 'open'";
   const res = await db.batch([
     db
-      .prepare(`INSERT INTO ledger (user_id, item_id, event, reason, at) SELECT user_id, id, 'dismissed', ?, ? FROM items WHERE ${eligible}`)
-      .bind(IMPORTED_HISTORY_REASON, now, OWNER_ID, accountId),
+      .prepare(`INSERT INTO ledger (user_id, item_id, event, via, reason, at) SELECT user_id, id, 'dismissed', ?, ?, ? FROM items WHERE ${eligible}`)
+      .bind(IMPORTED_HISTORY_VIA, IMPORTED_HISTORY_REASON, now, OWNER_ID, accountId),
     db
       .prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`)
       .bind(now, OWNER_ID, accountId),

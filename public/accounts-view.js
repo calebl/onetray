@@ -16,3 +16,7 @@ export function basecampConnectState(settings, accounts) {
   if (!settings?.basecamp?.configured) return "setup";
   return liveBasecamp(accounts).length ? "connected" : "connect";
 }
+
+export function canClearImportedHistory(account) {
+  return account?.source === "basecamp" && account.status !== "reauth" && account.status !== "disconnected" && !!account.poller?.connected && !account.poller.halted;
+}

@@ -3,7 +3,7 @@
  * nothing were connected; the connected account's own card carries Sign in again and Disconnect.
  */
 import { describe, expect, it } from "vitest";
-import { basecampConnectState, liveBasecamp } from "../public/accounts-view.js";
+import { basecampConnectState, canClearImportedHistory, liveBasecamp } from "../public/accounts-view.js";
 
 const configured = { basecamp: { configured: true } };
 const account = (status: string, source = "basecamp") => ({ id: `owner~${source}-1`, source, status, label: "Honcho Design" });
@@ -25,5 +25,15 @@ describe("the Basecamp connect action", () => {
   it("counts only Basecamp sign-ins that are not disconnected", () => {
     expect(liveBasecamp([account("ok"), account("disconnected"), account("ok", "github")]).map((a: { status: string }) => a.status)).toEqual(["ok"]);
     expect(basecampConnectState(configured, [account("ok", "github")])).toBe("connect");
+  });
+
+  it("offers imported-history clearing only while Basecamp is connected and polling", () => {
+    const polling = { ...account("ok"), poller: { connected: true, halted: null } };
+    expect(canClearImportedHistory(polling)).toBe(true);
+    expect(canClearImportedHistory({ ...polling, status: "error" })).toBe(true);
+    expect(canClearImportedHistory({ ...polling, status: "reauth", poller: { connected: true, halted: "sign in again" } })).toBe(false);
+    expect(canClearImportedHistory({ ...polling, poller: { connected: false, halted: null } })).toBe(false);
+    expect(canClearImportedHistory({ ...polling, status: "disconnected" })).toBe(false);
+    expect(canClearImportedHistory({ ...polling, source: "github" })).toBe(false);
   });
 });

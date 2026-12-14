@@ -1,7 +1,7 @@
 // onetray's screen: one list, oldest first, with Open / Deferred / Processed and a source filter.
 // Every value from a source is put on the page as text (textContent), never as HTML.
 
-import { basecampConnectState, liveBasecamp } from "./accounts-view.js";
+import { basecampConnectState, canClearImportedHistory, liveBasecamp } from "./accounts-view.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const SOURCE_MARK = { basecamp: "BC", github: "GH", gmail: "M", slack: "SL" };
@@ -400,7 +400,7 @@ async function loadAccounts(generation = ++state.loadGeneration) {
           if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
           await registerWebhooks(a.id);
         } }, "Register wake webhooks"));
-        if (a.source === "basecamp" && p.historyClearAvailable) {
+        if (canClearImportedHistory(a)) {
           acts.push(el("button", { class: "danger", onclick: async () => {
             if (!confirm("Clear imported history? Open items from this Basecamp sign-in move to Processed. Deferred and already-processed items stay as they are. The next sync brings back only what is unread now.")) return;
             const result = await act(a.id, "clear-imported-history");
