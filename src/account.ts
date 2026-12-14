@@ -265,8 +265,8 @@ export class AccountPoller extends DurableObject<Env> {
       const meta = await this.meta();
       if (!meta || !(await this.ctx.storage.get<string>("grant"))) throw new VerbError("account is not connected", 409);
       if (meta.halted) throw new VerbError("account is not polling", 409);
-      const cleared = await clearImportedHistoryItems(this.env.DB, meta.accountId);
       for (const seat of meta.seats) await this.ctx.storage.delete(`seat:${seat.accountId}`);
+      const cleared = await clearImportedHistoryItems(this.env.DB, meta.accountId);
       await this.ctx.storage.setAlarm(Date.now() + 1000);
       return cleared;
     });
