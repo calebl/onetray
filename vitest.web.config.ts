@@ -1,0 +1,6 @@
+import { defineConfig } from "vitest/config";
+
+// The browser page's tests run in plain Node (public/app.js under node:vm with a stand-in DOM), not in workerd.
+export default defineConfig({
+  test: { include: ["test/web/**/*.test.ts"], environment: "node" },
+});

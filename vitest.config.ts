@@ -23,6 +23,7 @@ export default defineConfig(async () => {
     ],
     test: {
       setupFiles: ["./test/setup.ts"],
+      exclude: ["test/web/**", "node_modules/**"],
     },
   };
 });
