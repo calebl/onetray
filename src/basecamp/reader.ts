@@ -1,6 +1,7 @@
 /**
  * The Basecamp source: one read of the owner's /my/readings.json per seat (Basecamp account), and for each
- * notification whose cursor moved, one read of the thread it points at, turning it into items.
+ * unread notification whose cursor moved, one read of the thread it points at, turning it into items.
+ * Read notifications are never listed.
  * The rules are basecamp-mate's (docs/notifications.md), translated to the REST API; docs/onetray.md
  * ("The Basecamp source") states them for onetray.
  *
@@ -38,6 +39,8 @@ export interface SeatRead {
   /** notifications left for the next read (request budget spent or a thread read failed) */
   pending: number;
   failed: string[];
+  /** the thread key of every notification Basecamp lists as unread now, whether or not it was read this time */
+  unreadThreads: string[];
 }
 
 /** Basecamp's own notifications, never the owner's input (basecamp-mate ignores them too). */
@@ -108,21 +111,23 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
   const reserve = opts.reserve ?? 3;
   const readAt = new Date().toISOString();
   const data = await api.readings(seat.href); // a failed read throws: nothing moves, the next read retries
+  // Only Basecamp's unread notifications (its Hey! menu's unread items) are read. Read notifications are never
+  // listed: Basecamp keeps their `unread_at` after they are read, so that field cannot tell unread from read.
   const byId = new Map<number, BcReading>();
-  for (const r of data.reads ?? []) byId.set(r.id, r);
-  for (const r of data.unreads ?? []) byId.set(r.id, r); // unread wins when both list it
+  for (const r of data.unreads ?? []) byId.set(r.id, r);
   const readings = [...byId.values()].sort((a, b) => stamp(a).localeCompare(stamp(b)) || a.id - b.id);
 
   const cursors = state.readings ?? {};
   const threads: Record<string, number> = { ...(state.threads ?? {}) };
   const next: Record<string, string> = {};
-  const pendingReadings = new Set(state.pendingReadings ?? []);
+  const unreadIds = new Set(readings.map((r) => String(r.id)));
+  // A notification left pending and read in Basecamp since is no longer unread: it is dropped, not retried.
+  const pendingReadings = new Set((state.pendingReadings ?? []).filter((id) => unreadIds.has(id)));
   const items: NewItem[] = [];
   const notes: string[] = [];
   const failed: string[] = [];
   const cache = new Map<string, ThreadPage<BcComment>>();
   let pending = 0;
-  let seeded = 0;
 
   const person = (p: BcPerson | undefined) => ({
     authorId: p?.id != null ? String(p.id) : null,
@@ -202,11 +207,11 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
 
   /**
    * The thread's new comments (or a chat's new lines) since its cursor, one item each; the owner's own are
-   * read past, never listed. A thread's first read starts at the notification's first unread entry (its
-   * anchor) or, when it names none, at its unread time or the previous read boundary. A notification that names an entry the
+   * read past, never listed. A read never starts before the notification's first unread entry (its anchor); a
+   * thread's first read without one starts at its unread time or the previous read boundary. A notification that names an entry the
    * cursor already passed (a late @mention) lists that entry again: its key makes it the same item.
    */
-  const readThread = async (r: BcReading, w: Where, chat: boolean, active: boolean): Promise<NewItem[]> => {
+  const readThread = async (r: BcReading, w: Where, chat: boolean): Promise<NewItem[]> => {
     const key = `${w.bucket}:${w.thread}`;
     const cursor = threads[key];
     const anchored = w.anchor !== null && w.anchor !== w.thread;
@@ -214,9 +219,10 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     if (anchored && (r.type === "Mention" || r.section === "mentions")) mentioned.add(w.anchor!);
     let start = cursor ?? 0;
     let since: string | null = null;
-    if (cursor === undefined) {
-      if (anchored) start = w.anchor! - 1;
-      else since = r.unread_at ?? state.readAt ?? null;
+    // Entries before the first unread one were read in Basecamp, even when onetray's cursor is older.
+    if (anchored) start = Math.max(start, w.anchor! - 1);
+    else if (cursor === undefined) {
+      since = r.unread_at ?? state.readAt ?? null;
     }
     let page = cache.get(key);
     if (!page) {
@@ -227,10 +233,6 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     }
     const entries = page.entries;
     const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);
-    if (cursor === undefined && !active) {
-      threads[key] = newest;
-      return [];
-    }
     const ping = r.section === "pings" || w.path === "circles";
     const out: NewItem[] = [];
     for (const c of entries) {
@@ -250,7 +252,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     }
     threads[key] = Math.max(cursor ?? 0, newest, start);
     if (page.truncated) out.push(truncatedItem(r, w));
-    if (out.length === 0 && active && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
+    if (out.length === 0 && !(anchored && entries.some((c) => c.id === w.anchor))) out.push(readingItem(r, w));
     return out;
   };
 
@@ -258,18 +260,9 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const id = String(r.id);
     const s = stamp(r);
     const prev = cursors[id];
-    const unread = !!r.unread_at;
-    const afterLastRead = !!state.readAt && Date.parse(s) > Date.parse(state.readAt);
-    const active = unread || afterLastRead || pendingReadings.has(id);
     if (r.section === "bubbles" || QUIET.has(r.type ?? "") || prev === s) {
       next[id] = s;
       pendingReadings.delete(id);
-      continue;
-    }
-    if (prev === undefined && !active) {
-      next[id] = s;
-      pendingReadings.delete(id);
-      seeded++;
       continue;
     }
     const w = parseReading(r);
@@ -277,7 +270,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     const thread = !!w.bucket && w.thread !== null && (chat || r.type === "Comment" || r.type === "Mention" ||
       (w.anchor !== null && w.anchor !== w.thread));
     if (!thread) {
-      if (active) items.push(readingItem(r, w));
+      items.push(readingItem(r, w));
       next[id] = s;
       pendingReadings.delete(id);
       continue;
@@ -289,7 +282,7 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       continue;
     }
     try {
-      items.push(...(await readThread(r, w, chat, active)));
+      items.push(...(await readThread(r, w, chat)));
       next[id] = s;
       pendingReadings.delete(id);
     } catch (e) {
@@ -299,7 +292,6 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
       if (!(e instanceof BudgetSpent)) failed.push(`${w.bucket}:${w.thread}: ${(e as Error).message}`);
     }
   }
-  if (seeded) notes.push(`${seeded} read notification(s) seeded, not listed`);
   if (pending) notes.push(`${pending} notification(s) left for the next read`);
   return {
     items,
@@ -312,5 +304,6 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     notes,
     pending,
     failed,
+    unreadThreads: [...new Set(readings.map((r) => threadKey(parseReading(r), r)))],
   };
 }

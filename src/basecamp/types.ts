@@ -29,7 +29,7 @@ export interface BcReading {
   created_at?: string;
   updated_at?: string;
   section?: string; // inbox | chats | pings | bubbles | mentions
-  unread_count?: number;
+  unread_count?: number | null;
   unread_at?: string | null;
   read_at?: string | null;
   readable_identifier?: string;

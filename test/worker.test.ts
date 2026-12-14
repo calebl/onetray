@@ -6,9 +6,11 @@
 import { createScheduledController, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pollerStub, type AccountPoller } from "../src/account";
+import { pollerStub, type AccountPoller, type Meta } from "../src/account";
+import { insertItems, NOT_UNREAD_REASON } from "../src/db";
 import worker from "../src/index";
-import { comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
+import type { NewItem } from "../src/items";
+import { ACCOUNT, comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
 const ORIGIN = "https://onetray.app";
@@ -667,6 +669,112 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0);
     expect((await stub().status()).connected).toBe(false);
     expect(await runDurableObjectAlarm(stub())).toBe(false);
+  });
+});
+
+describe("only unread notifications reach the tray", () => {
+  /** An item as an earlier version stored it from read notification history, in thread `thread` of the fake account. */
+  const historyItem = (key: string, thread: number): NewItem => ({
+    externalKey: key,
+    kind: "assignment",
+    kindLabel: "assigned you",
+    accountLabel: "Honcho Design",
+    authorId: "2002",
+    authorName: "Jane Doe",
+    authorEmail: "jane@corp.example",
+    authorRole: "team",
+    title: `old ${key}`,
+    text: "",
+    textIsExcerpt: true,
+    url: null,
+    containerId: String(PROJECT),
+    containerName: "The Leto Laptop",
+    threadKey: `basecamp:${ACCOUNT}:${PROJECT}:${thread}`,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  const itemState = async (key: string) =>
+    env.DB.prepare("SELECT id, state, outcome FROM items WHERE external_key = ?").bind(key).first<{ id: number; state: string; outcome: string | null }>();
+  /** Make the stored sign-in look like one an earlier version made: no historyCleared mark. */
+  const asPreFixSignIn = () =>
+    runInDurableObject(stub(), async (_o: AccountPoller, state) => {
+      const meta = (await state.storage.get<Meta>("meta"))!;
+      delete meta.historyCleared;
+      await state.storage.put("meta", meta);
+    });
+
+  it("never imports the account's read history on the first read", async () => {
+    bc.unreads = [note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
+    bc.reads = [note(1, { type: "Assignment", thread: 10, unread: false }), note(2, { thread: 20, anchor: 21, unread: false })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const data = (await (await call("/api/items?view=open")).json()) as { items: Array<{ title: string }> };
+    expect(data.items.map((i) => i.title)).toEqual(["Ship the deck"]);
+  });
+
+  it("clears open items a pre-fix sign-in imported from read history, once, through the ledger", async () => {
+    bc.unreads = [note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
+    await signIn();
+    await asPreFixSignIn();
+    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [
+      historyItem("reading:1:old", 10),
+      historyItem("reading:2:old", 20),
+      historyItem("reading:4:old", 40),
+      historyItem("reading:3:still-unread", 30),
+    ]);
+    const deferred = (await itemState("reading:2:old"))!;
+    expect((await call(`/api/items/${deferred.id}/defer`, { method: "POST", body: JSON.stringify({ until: new Date(Date.now() + 86400000).toISOString() }) })).status).toBe(200);
+    const done = (await itemState("reading:4:old"))!;
+    expect((await call(`/api/items/${done.id}/done`, { method: "POST", body: "{}" })).status).toBe(200);
+    bc.calls = [];
+
+    await runDurableObjectAlarm(stub());
+
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
+    expect(await itemState("reading:2:old")).toMatchObject({ state: "deferred" }); // the owner's choice stands
+    expect(await itemState("reading:4:old")).toMatchObject({ state: "processed", outcome: "done" });
+    expect(await itemState("reading:3:still-unread")).toMatchObject({ state: "open" });
+    const fresh = (await (await call("/api/items?view=open")).json()) as { items: Array<{ title: string }> };
+    expect(fresh.items.map((i) => i.title).sort()).toEqual(["Ship the deck", "old reading:3:still-unread"]);
+    const dropped = (await itemState("reading:1:old"))!;
+    const detail = (await (await call(`/api/items/${dropped.id}`)).json()) as { ledger: Array<{ event: string; reason: string | null }> };
+    expect(detail.ledger.map((l) => [l.event, l.reason])).toEqual([
+      ["received", null],
+      ["dismissed", NOT_UNREAD_REASON],
+    ]);
+    // Basecamp is only read.
+    expect(bc.calls.filter((c) => !c.startsWith("GET "))).toEqual([]);
+    // Undo brings a cleared item back.
+    expect((await call(`/api/items/${dropped.id}/undo`, { method: "POST", body: "{}" })).status).toBe(200);
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "open" });
+
+    // Once only: later reads leave open items alone.
+    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [historyItem("reading:5:old", 50)]);
+    await runDurableObjectAlarm(stub());
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "open" });
+    expect(await itemState("reading:5:old")).toMatchObject({ state: "open" });
+    expect(await runInDurableObject(stub(), async (_o: AccountPoller, state) => (await state.storage.get<Meta>("meta"))!.historyCleared)).toBe(true);
+  });
+
+  it("does not clear anything for a sign-in made by this version", async () => {
+    bc.unreads = [];
+    await signIn();
+    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [historyItem("reading:1:kept", 10)]);
+    await runDurableObjectAlarm(stub());
+    expect(await itemState("reading:1:kept")).toMatchObject({ state: "open" });
+  });
+
+  it("keeps the clean-up pending while a seat's readings cannot be read", async () => {
+    bc.unreads = [];
+    await signIn();
+    await asPreFixSignIn();
+    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [historyItem("reading:1:old", 10)]);
+    bc.fail.add("/my/readings.json");
+    await runDurableObjectAlarm(stub());
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "open" });
+    bc.fail.clear();
+    await runDurableObjectAlarm(stub());
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
   });
 });
 

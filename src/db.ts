@@ -336,6 +336,34 @@ export async function drop(db: D1Database, id: number, reason: string | null, no
   await requireChanged(db, id, res[1]?.meta.changes, "item is already processed");
 }
 
+/** The ledger reason on items the one-time clean-up of the earlier history import dropped. */
+export const NOT_UNREAD_REASON = "not unread in Basecamp: cleared from the first import";
+
+/**
+ * One-time clean-up of the history an earlier version imported: drop each open item of one Basecamp seat in
+ * this account whose thread Basecamp no longer lists as unread. Ledger lines are appended (`dismissed`), never
+ * edited, so Undo brings any of them back. Deferred and processed items are left as the owner set them.
+ */
+export async function dropNotUnread(
+  db: D1Database,
+  accountId: string,
+  threadPrefix: string,
+  unreadThreads: string[],
+  now = nowIso(),
+): Promise<number> {
+  const keep = unreadThreads.length ? `AND thread_key NOT IN (SELECT value FROM json_each(?))` : "";
+  const eligible = `user_id = ? AND account_id = ? AND state = 'open' AND substr(thread_key, 1, ?) = ? ${keep}`;
+  const binds: unknown[] = [OWNER_ID, accountId, threadPrefix.length, threadPrefix];
+  if (unreadThreads.length) binds.push(JSON.stringify(unreadThreads));
+  const res = await db.batch([
+    db
+      .prepare(`INSERT INTO ledger (user_id, item_id, event, reason, at) SELECT user_id, id, 'dismissed', ?, ? FROM items WHERE ${eligible}`)
+      .bind(NOT_UNREAD_REASON, now, ...binds),
+    db.prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, ...binds),
+  ]);
+  return res[1]?.meta.changes ?? 0;
+}
+
 const SCOPE_COLUMN: Record<MuteScope, "thread_key" | "author_id" | "container_id"> = {
   thread: "thread_key",
   sender: "author_id",

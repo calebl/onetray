@@ -51,10 +51,12 @@ export function note(
     bucket_name: "The Leto Laptop",
     creator: who,
     created_at: at,
-    unread_at: unread ? at : null,
-    updated_at: at,
-    read_at: unread ? null : at,
-    unread_count: unread ? 1 : 0,
+    // As Basecamp answers: a read notification keeps the `unread_at` of its last activity and gains a later
+    // `read_at`, so only membership in `unreads` says it is unread.
+    unread_at: at,
+    updated_at: unread ? at : new Date(Date.parse(at) + 60_000).toISOString(),
+    read_at: unread ? null : new Date(Date.parse(at) + 60_000).toISOString(),
+    unread_count: unread ? 1 : null,
     readable_identifier: gid(anchor ?? thread),
     app_url: app,
     subscription_url: `${HREF}/buckets/${bucket}/recordings/${thread}/subscription.json`,

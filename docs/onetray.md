@@ -36,7 +36,9 @@ secret, an environment variable or a deploy:
 2. On the Accounts page the owner pastes the app's client ID and secret (stored in D1's
    `settings`, the secret sealed), and optionally the agent seats' emails.
 3. "Connect Basecamp" runs the OAuth sign-in. Until step 2 is done the button is disabled and
-   `/oauth/basecamp/start` answers 409.
+   `/oauth/basecamp/start` answers 409. Once a Basecamp sign-in is connected, the Basecamp card
+   names it instead of offering Connect; the account's own card offers "Sign in again" and
+   "Disconnect", and a disconnected account offers "Connect again".
 
 The Worker's own infrastructure secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY`) are set once at
 deploy by whoever deploys; the owner never touches them. The Basecamp app is first-time setup:
@@ -103,7 +105,7 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 
 | Guarantee | How |
 | --- | --- |
-| Catch-up within Basecamp's current readings snapshot | each account's poller keeps its cursors and reads on its own alarm; a webhook only moves the alarm sooner, and the cron re-arms a lost alarm. Basecamp exposes at most 100 unread notifications plus the first page of reads here, so after a longer outage the owner may need to check Basecamp itself |
+| Catch-up within what is still unread | each account's poller keeps its cursors and reads on its own alarm; a webhook only moves the alarm sooner, and the cron re-arms a lost alarm. Basecamp exposes at most 100 unread notifications, and only unread ones are listed, so after a longer outage activity the owner already read in Basecamp is not listed |
 | No duplicates | `items` is unique on `(account_id, external_key)`; a replayed read inserts nothing, and the poller is single-threaded per account |
 | Order | listed by the source's `created_at`, never by arrival |
 | Nothing fails silently | if an account pass fails while reading a seat, that seat's previous cursor state remains while seats already saved in the same pass stay advanced; the poller records the cause on the account (shown on the Accounts page, logged once per cause) and retries. A read that ran out of its request budget leaves the rest for the next read |
@@ -132,19 +134,22 @@ documented Basecamp 5 REST endpoints.
 
 **One read** per Basecamp account in the grant, every 30 seconds, as the owner:
 `GET /my/readings.json`, "the same data that powers the sidebar notifications in Basecamp"
-(`unreads`, capped at 100 by Basecamp, and the first page of `reads`). Each notification has a
-cursor: when it last became unread (`unread_at`), else when it changed.
+(`unreads`, capped at 100 by Basecamp, and the first page of `reads`). Each unread notification
+has a cursor: when it last became unread (`unread_at`), else when it changed.
 
-- **First sight.** On the first read after signing in, read notifications are history: their
-  cursors are seeded and nothing is listed. Unread notifications are listed. On later reads, a
-  notification whose activity stamp is newer than the previous read is processed even if the
-  owner already read it in Basecamp, provided it still appears in the bounded readings snapshot.
+- **Unread only.** Only notifications Basecamp lists under `unreads` (the Hey! menu's unread
+  items) are listed, on the first read and every later one. Notifications under `reads` are the
+  account's history and are never listed or followed into their threads: Basecamp keeps their
+  `unread_at` after they are read, so membership in `unreads`, not that field, decides. A
+  notification the owner reads in Basecamp before onetray reads it is not listed; when it turns
+  unread again it is listed from its first unread entry.
 - **Unchanged** notifications read nothing more.
 - **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
   Ping) runs one bounded read of that thread, and each fetched new comment or line becomes its own item. Each
-  thread keeps its own cursor (the newest comment or line id read there). A thread's first read
-  starts at the notification's first unread entry (its `readable_identifier`), or, when it names
-  none, at when it became unread (with basecamp-mate's 60-second slack). The owner's own comments
+  thread keeps its own cursor (the newest comment or line id read there). A thread read never
+  starts before the notification's first unread entry (its `readable_identifier`); a thread's
+  first read for a notification that names none starts at when it became unread (with
+  basecamp-mate's 60-second slack). The owner's own comments
   and lines are read past and never listed.
 - **Mentions.** A comment or line that @mentions the owner, or one a mention notification names,
   is a `mention`. A mention notification for a comment already listed lists it again under the
@@ -155,18 +160,20 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   onetray read - open in Basecamp” item linking back to the thread. Entries omitted beyond the cap
   are read in Basecamp through that handoff, not delivered as separate tray items.
 - **A notification about the recording itself** (an assignment, a completion, a new message, a
-  check-in reminder) is one item when it becomes active, whether still unread or read between
-  polls. Its text is Basecamp's `content_excerpt`, visibly marked as an excerpt, and its link opens
+  check-in reminder) is one item when it becomes unread. Its text is Basecamp's `content_excerpt`, visibly marked as an excerpt, and its link opens
   the full recording in Basecamp.
-- **An active notification whose thread shows nothing new** (a removed comment) is still listed
-  once as itself, so a notification is never lost.
-- **A notification the owner read in Basecamp** before the first poll is seeded as history. One
-  read between later polls is processed normally: thread notifications list new comments and
-  lines, and notification-level activity becomes an excerpt item.
+- **An unread notification whose thread shows nothing new** (a removed comment) is still listed
+  once as itself, so an unread notification is never lost.
+- **Clean-up of the earlier history import.** An earlier version listed read notifications from
+  the account's history. On the first full read after upgrading, a sign-in stored by that version
+  drops each of its open items whose thread Basecamp no longer lists as unread, once, by appending
+  a `dismissed` ledger line with the reason "not unread in Basecamp: cleared from the first
+  import"; Undo brings any of them back. Deferred and processed items are left as they are, and
+  nothing is written to Basecamp. Sign-ins made by this version skip the clean-up.
 - **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
-  it; a failed readings read changes nothing.
+  it while the notification is still unread; a failed readings read changes nothing.
 - **Limits:** one sign-in may contain up to 10 Basecamp accounts. At that limit the OAuth
   callback and an hourly identity-check poll fit in one Workers Free invocation. Each webhook
   registration attempt stays within the per-call limit. Workers
@@ -174,11 +181,10 @@ cursor: when it last became unread (`unread_at`), else when it changed.
   requests; notifications past that wait for the next read, 10 seconds later. The poller
   persists a round-robin seat resume point so a busy earlier seat cannot starve later seats.
   A 429 waits for `Retry-After`.
-- **Snapshot boundary.** Basecamp returns at most 100 unread notifications and the first page of
-  read notifications. onetray catches up from what remains in that snapshot; after a longer outage,
-  older activity may require checking Basecamp itself.
-- **No writes.** onetray does not mark notifications read in Basecamp in phase 1: within the
-  snapshot, the cursor rather than the read flag decides what is new.
+- **Snapshot boundary.** Basecamp returns at most 100 unread notifications. onetray catches up
+  from what is still unread; activity the owner read in Basecamp meanwhile is not listed.
+- **No writes.** onetray does not mark notifications read in Basecamp in phase 1: among unread
+  notifications, the cursor decides what is new.
 
 ### Webhooks
 
@@ -225,8 +231,9 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with the owner's person id there), the notification
-cursors and thread cursors per seat, the round-robin seat resume point, and each project's
-registered webhook id or polling-only classification.
+cursors and thread cursors per seat, the round-robin seat resume point, whether the one-time
+clean-up of the earlier history import has run, and each project's registered webhook id or
+polling-only classification.
 
 ## Hosting
 
