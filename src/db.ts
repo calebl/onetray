@@ -141,8 +141,9 @@ export const IMPORTED_HISTORY_VIA = "clear-history";
 
 /**
  * Add a read's items in one transaction. An item already stored (same account and key) is not added again;
- * one cleared by the imported-history action reopens, and one a later notification calls a mention becomes
- * a mention. An item a mute rule matches is stored straight into Processed with a `skipped` ledger line.
+ * one cleared by the imported-history action is reconsidered against active mute rules, and one a later
+ * notification calls a mention becomes a mention. An item a mute rule matches is stored straight into
+ * Processed with a `skipped` ledger line.
  */
 export async function insertItems(db: D1Database, accountId: string, source: string, items: NewItem[], now = nowIso()): Promise<InsertResult> {
   const result: InsertResult = { added: 0, skipped: 0, upgraded: 0, reopened: 0 };

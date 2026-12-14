@@ -1,7 +1,7 @@
 # onetray: the contract
 
-onetray is one person's single tray. Every notification from every account the owner connects
-lands in one list, labelled with where it came from, to be processed. It is not a team
+onetray is one person's single tray. Unread notifications from every account the owner connects
+land in one list, labelled with where they came from, to be processed. It is not a team
 platform: there is one user, no sharing, no per-platform trays, no trays for agents, and no
 delegation. In this version the owner acts where the notification lives: each item links
 back to its source, and the owner marks it done on return.
@@ -167,11 +167,13 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
 - **An unread notification whose thread shows nothing new** (a removed comment) is still listed
   once as itself, so an unread notification is never lost.
 - **Clear an earlier history import.** An earlier version could list read notifications from the
-  account's history. While a connected account is polling, its card offers **Clear imported history** behind
-  a confirmation step. Every Open item stored for that sign-in moves to Processed with an appended `dismissed` ledger line.
-  Deferred and already-processed items stay as the owner set them, Undo still works, and nothing is written
-  to Basecamp. The action can be run again later. It resets that sign-in's cursors, so its next unread-only sync reopens only items that
-  Basecamp currently lists as unread, with an appended `reopened` ledger line.
+  account's history. While a connected account is polling, its card offers **Clear imported
+  history** behind a confirmation step. Every Open item stored for that sign-in moves to
+  Processed with a `dismissed` ledger line marked `via: clear-history`. Deferred and
+  already-processed items stay as the owner set them, Undo still works, and nothing is written
+  to Basecamp. The action can be run again later. It resets that sign-in's cursors, so its next
+  unread-only sync reopens items that Basecamp currently lists as unread with `via: source`;
+  an item matching an active mute rule stays Processed with a new `skipped` ledger line.
 - **Ignored:** Basecamp's own notifications (`BoostReport`, `Bulletin`, `Onboarding`), boosts on
   the owner's own things, and bubble-ups (Basecamp's "bubble up later").
 - **Failures:** a failed thread read keeps that notification's cursor, so the next read retries
