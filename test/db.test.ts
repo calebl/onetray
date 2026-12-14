@@ -130,6 +130,27 @@ describe("insertItems", () => {
     ]);
   });
 
+  it.each([
+    ["thread", 'muted thread "Re: Launch plan"'],
+    ["sender", "muted Jane Doe"],
+    ["container", "muted project Leto"],
+  ] as const)("applies an active %s mute when a cleared item returns", async (scope, reason) => {
+    await insertItems(env.DB, ACCT, "basecamp", [item("cleared"), item("keeper")]);
+    await defer(env.DB, await idOf("keeper"), "2026-12-11T09:00:00.000Z", "2026-12-10T12:00:00.000Z");
+    expect(await clearImportedHistoryItems(env.DB, ACCT)).toBe(1);
+    await mute(env.DB, await idOf("keeper"), scope, "2026-12-10T12:01:00.000Z");
+
+    const result = await insertItems(env.DB, ACCT, "basecamp", [item("cleared")], "2026-12-10T12:02:00.000Z");
+
+    expect(result).toEqual({ added: 0, skipped: 1, upgraded: 0, reopened: 0 });
+    expect(await env.DB.prepare("SELECT state, outcome FROM items WHERE external_key = 'cleared'").first()).toEqual({ state: "processed", outcome: "skipped" });
+    expect((await itemLedger(env.DB, await idOf("cleared"))).map((line) => [line.event, line.via, line.reason, line.rule_id])).toEqual([
+      ["received", null, null, null],
+      ["dismissed", "clear-history", IMPORTED_HISTORY_REASON, null],
+      ["skipped", null, reason, expect.any(Number)],
+    ]);
+  });
+
   it("does not reopen a manual Drop that uses the clear-history display reason", async () => {
     await insertItems(env.DB, ACCT, "basecamp", [item("comment:22")]);
     await drop(env.DB, await idOf("comment:22"), IMPORTED_HISTORY_REASON);

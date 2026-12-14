@@ -156,10 +156,11 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
   is a `mention`. A mention notification for a comment already listed lists it again under the
   same key, which upgrades the stored item to a mention instead of adding a second one.
 - **Thread pages.** Comments are read oldest first for up to 20 pages; chat lines are read
-  newest first for up to four pages or until the saved cursor is reached. If new activity exceeds
-  either cap, the fetched entries become items and onetray adds a visible “more in this thread than
-  onetray read - open in Basecamp” item linking back to the thread. Entries omitted beyond the cap
-  are read in Basecamp through that handoff, not delivered as separate tray items.
+  newest first for up to four pages or until the saved cursor is reached. If a capped comment read
+  does not reach the notification's anchor, its historical prefix is not listed; the notification and
+  a visible “more in this thread than onetray read - open in Basecamp” handoff are listed instead.
+  Otherwise fetched entries become items and a capped read adds the same handoff. Entries omitted
+  beyond the cap are read in Basecamp through that handoff, not delivered as separate tray items.
 - **A notification about the recording itself** (an assignment, a completion, a new message, a
   check-in reminder) is one item when it becomes unread. Its text is Basecamp's `content_excerpt`, visibly marked as an excerpt, and its link opens
   the full recording in Basecamp.

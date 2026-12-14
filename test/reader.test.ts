@@ -105,6 +105,18 @@ describe("the first read", () => {
     expect(r.items.map((i) => i.externalKey)).toEqual(["comment:22", "comment:23"]);
   });
 
+  it("does not treat a truncated comment prefix as unread when it never reaches the anchor", async () => {
+    bc.pageSize = 1;
+    bc.unreads = [note(2, { thread: 20, anchor: 1000, unreadCount: 2 })];
+    bc.setComments(20, Array.from({ length: 21 }, (_, i) => comment(i + 1, { parent: 20 })));
+    const r = await read();
+    expect(r.items.map((item) => [item.externalKey, item.kind])).toEqual([
+      ["reading:2:2026-12-10T10:00:01.000Z", "comment"],
+      [`thread-overflow:${PROJECT}:20:2026-12-10T10:00:01.000Z`, "thread-overflow"],
+    ]);
+    expect(threadCalls()).toHaveLength(20);
+  });
+
   it("starts at when the notification became unread when it names no comment", async () => {
     bc.unreads = [note(2, { thread: 20, anchor: null, at: "2026-12-10T10:00:00.000Z" })];
     bc.setComments(20, [

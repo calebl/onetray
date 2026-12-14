@@ -170,16 +170,36 @@ export async function insertItems(db: D1Database, accountId: string, source: str
   }
   const stmts: D1PreparedStatement[] = [];
   const insertedAt: number[] = [];
+  const clearedAt: number[] = [];
   const idOf = "(SELECT id FROM items WHERE account_id = ? AND external_key = ?)";
   for (const it of unique.values()) {
+    const ruleId = `(SELECT id FROM rules WHERE user_id = ? AND account_id = ? AND active = 1 AND (
+      (scope = 'thread' AND value = ?) OR (scope = 'sender' AND value = ?) OR (scope = 'container' AND value = ?)
+    ) ORDER BY id LIMIT 1)`;
+    const ruleBinds = [OWNER_ID, accountId, it.threadKey, it.authorId, it.containerId];
     const had = existing.get(it.externalKey);
     if (had !== undefined) {
       if (had.cleared) {
+        clearedAt.push(stmts.length);
         stmts.push(
-          db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) VALUES (?, ${idOf}, 'reopened', 'source', ?)`).bind(OWNER_ID, accountId, it.externalKey, now),
-          db.prepare("UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE account_id = ? AND external_key = ?").bind(accountId, it.externalKey),
+          db
+            .prepare(
+              `UPDATE items SET state = CASE WHEN ${ruleId} IS NULL THEN 'open' ELSE 'processed' END,
+                 outcome = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE 'skipped' END,
+                 defer_until = NULL, processed_at = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE ? END
+               WHERE account_id = ? AND external_key = ? RETURNING outcome`,
+            )
+            .bind(...ruleBinds, ...ruleBinds, ...ruleBinds, now, accountId, it.externalKey),
+          db
+            .prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT ?, ${idOf}, 'reopened', 'source', ? WHERE ${ruleId} IS NULL`)
+            .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
+          db
+            .prepare(
+              `INSERT INTO ledger (user_id, item_id, event, reason, rule_id, at)
+               SELECT ?, ${idOf}, 'skipped', 'muted ' || label, id, ? FROM rules WHERE id = ${ruleId}`,
+            )
+            .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
         );
-        result.reopened++;
       }
       if (it.kind === "mention" && had.kind !== "mention") {
         stmts.push(
@@ -190,10 +210,6 @@ export async function insertItems(db: D1Database, accountId: string, source: str
       continue;
     }
     insertedAt.push(stmts.length);
-    const ruleId = `(SELECT id FROM rules WHERE user_id = ? AND account_id = ? AND active = 1 AND (
-      (scope = 'thread' AND value = ?) OR (scope = 'sender' AND value = ?) OR (scope = 'container' AND value = ?)
-    ) ORDER BY id LIMIT 1)`;
-    const ruleBinds = [OWNER_ID, accountId, it.threadKey, it.authorId, it.containerId];
     stmts.push(
       db
         .prepare(
@@ -239,6 +255,10 @@ export async function insertItems(db: D1Database, accountId: string, source: str
     for (const index of insertedAt) {
       if (saved[index]?.results[0]?.outcome === "skipped") result.skipped++;
       else result.added++;
+    }
+    for (const index of clearedAt) {
+      if (saved[index]?.results[0]?.outcome === "skipped") result.skipped++;
+      else result.reopened++;
     }
   }
   return result;

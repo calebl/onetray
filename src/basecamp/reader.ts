@@ -231,12 +231,17 @@ export async function readSeat(api: BasecampApi, seat: Seat, state: SeatState, o
     }
     const entries = page.entries;
     const newest = entries.reduce((m, c) => Math.max(m, c.id), 0);
-    if (cursor === undefined && anchored && r.unread_count) {
+    const missingAnchor = !chat && anchored && page.truncated && !entries.some((c) => c.id === w.anchor);
+    if (cursor === undefined && anchored && r.unread_count && !missingAnchor) {
       const unread = entries.filter((c) => c.id <= w.anchor! && !own(c.creator)).slice(-r.unread_count);
       if (unread.length) start = unread[0]!.id - 1;
     }
     const ping = r.section === "pings" || w.path === "circles";
     const out: NewItem[] = [];
+    if (missingAnchor) {
+      threads[key] = Math.max(cursor ?? 0, newest, start);
+      return [readingItem(r, w), truncatedItem(r, w)];
+    }
     for (const c of entries) {
       const late = c.id <= start && mentioned.has(c.id);
       if (c.id <= start && !late) continue;
