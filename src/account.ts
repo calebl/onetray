@@ -13,7 +13,7 @@ import { RefreshRejected, refreshToken } from "./basecamp/oauth";
 import { readSeat, type Seat, type SeatState } from "./basecamp/reader";
 import type { BcProject, BcToken } from "./basecamp/types";
 import { seal, unseal } from "./crypto";
-import { insertItems, setAccountStatus, upsertAccount } from "./db";
+import { clearImportedHistoryItems, insertItems, setAccountStatus, upsertAccount, VerbError } from "./db";
 import type { Env } from "./env";
 import { agentEmails, basecampApp } from "./settings";
 
@@ -260,6 +260,18 @@ export class AccountPoller extends DurableObject<Env> {
     });
   }
 
+  async clearImportedHistory(): Promise<number> {
+    return this.serialize(async () => {
+      const meta = await this.meta();
+      if (!meta || !(await this.ctx.storage.get<string>("grant"))) throw new VerbError("account is not connected", 409);
+      if (meta.halted) throw new VerbError("account is not polling", 409);
+      for (const seat of meta.seats) await this.ctx.storage.delete(`seat:${seat.accountId}`);
+      const cleared = await clearImportedHistoryItems(this.env.DB, meta.accountId);
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+      return cleared;
+    });
+  }
+
   /** Forget the grant and the cursors. Items and the ledger stay in D1. */
   async disconnect(): Promise<void> {
     ++this.connectionRevision;
@@ -321,7 +333,9 @@ export class AccountPoller extends DurableObject<Env> {
         await this.ctx.storage.put(key, res.state); // ... then advance
         pending += res.pending;
         notes.push(...res.notes.map((note) => `${seat.name}: ${note}`), ...res.failed.map((f) => `${seat.name}: thread ${f}`));
-        if (ins.added || ins.skipped) console.log(`${id} ${seat.name}: ${ins.added} item(s) added, ${ins.skipped} skipped by mute rules`);
+        if (ins.added || ins.skipped || ins.reopened) {
+          console.log(`${id} ${seat.name}: ${ins.added} item(s) added, ${ins.reopened} reopened, ${ins.skipped} skipped by mute rules`);
+        }
       }
       meta.lastReadAt = Date.now();
       meta.notes = notes;

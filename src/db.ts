@@ -133,15 +133,20 @@ export interface InsertResult {
   added: number;
   skipped: number;
   upgraded: number;
+  reopened: number;
 }
+
+export const IMPORTED_HISTORY_REASON = "cleared imported Basecamp history";
+export const IMPORTED_HISTORY_VIA = "clear-history";
 
 /**
  * Add a read's items in one transaction. An item already stored (same account and key) is not added again;
- * one stored as a comment that a later notification calls a mention becomes a mention. An item a mute rule
- * matches is stored straight into Processed with a `skipped` ledger line.
+ * one cleared by the imported-history action is reconsidered against active mute rules, and one a later
+ * notification calls a mention becomes a mention. An item a mute rule matches is stored straight into
+ * Processed with a `skipped` ledger line.
  */
 export async function insertItems(db: D1Database, accountId: string, source: string, items: NewItem[], now = nowIso()): Promise<InsertResult> {
-  const result: InsertResult = { added: 0, skipped: 0, upgraded: 0 };
+  const result: InsertResult = { added: 0, skipped: 0, upgraded: 0, reopened: 0 };
   if (items.length === 0) return result;
   const unique = new Map<string, NewItem>();
   for (const it of items) {
@@ -149,22 +154,55 @@ export async function insertItems(db: D1Database, accountId: string, source: str
     if (!had || (it.kind === "mention" && had.kind !== "mention")) unique.set(it.externalKey, it);
   }
   const keys = [...unique.keys()];
-  const existing = new Map<string, string>();
+  const existing = new Map<string, { kind: string; cleared: boolean }>();
   for (let i = 0; i < keys.length; i += 50) {
     const chunk = keys.slice(i, i + 50);
     const r = await db
-      .prepare(`SELECT external_key, kind FROM items WHERE account_id = ? AND external_key IN (${chunk.map(() => "?").join(",")})`)
-      .bind(accountId, ...chunk)
-      .all<{ external_key: string; kind: string }>();
-    for (const row of r.results) existing.set(row.external_key, row.kind);
+      .prepare(
+        `SELECT i.external_key, i.kind, EXISTS (
+           SELECT 1 FROM ledger l WHERE l.item_id = i.id AND l.id = (SELECT MAX(last.id) FROM ledger last WHERE last.item_id = i.id)
+             AND l.event = 'dismissed' AND l.via = ?
+         ) AS cleared
+         FROM items i WHERE i.account_id = ? AND i.external_key IN (${chunk.map(() => "?").join(",")})`,
+      )
+      .bind(IMPORTED_HISTORY_VIA, accountId, ...chunk)
+      .all<{ external_key: string; kind: string; cleared: number }>();
+    for (const row of r.results) existing.set(row.external_key, { kind: row.kind, cleared: !!row.cleared });
   }
   const stmts: D1PreparedStatement[] = [];
   const insertedAt: number[] = [];
+  const clearedAt: number[] = [];
   const idOf = "(SELECT id FROM items WHERE account_id = ? AND external_key = ?)";
   for (const it of unique.values()) {
+    const ruleId = `(SELECT id FROM rules WHERE user_id = ? AND account_id = ? AND active = 1 AND (
+      (scope = 'thread' AND value = ?) OR (scope = 'sender' AND value = ?) OR (scope = 'container' AND value = ?)
+    ) ORDER BY id LIMIT 1)`;
+    const ruleBinds = [OWNER_ID, accountId, it.threadKey, it.authorId, it.containerId];
     const had = existing.get(it.externalKey);
     if (had !== undefined) {
-      if (it.kind === "mention" && had !== "mention") {
+      if (had.cleared) {
+        clearedAt.push(stmts.length);
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE items SET state = CASE WHEN ${ruleId} IS NULL THEN 'open' ELSE 'processed' END,
+                 outcome = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE 'skipped' END,
+                 defer_until = NULL, processed_at = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE ? END
+               WHERE account_id = ? AND external_key = ? RETURNING outcome`,
+            )
+            .bind(...ruleBinds, ...ruleBinds, ...ruleBinds, now, accountId, it.externalKey),
+          db
+            .prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT ?, ${idOf}, 'reopened', 'source', ? WHERE ${ruleId} IS NULL`)
+            .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
+          db
+            .prepare(
+              `INSERT INTO ledger (user_id, item_id, event, reason, rule_id, at)
+               SELECT ?, ${idOf}, 'skipped', 'muted ' || label, id, ? FROM rules WHERE id = ${ruleId}`,
+            )
+            .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
+        );
+      }
+      if (it.kind === "mention" && had.kind !== "mention") {
         stmts.push(
           db.prepare("UPDATE items SET kind = 'mention', kind_label = ? WHERE account_id = ? AND external_key = ?").bind(it.kindLabel, accountId, it.externalKey),
         );
@@ -173,10 +211,6 @@ export async function insertItems(db: D1Database, accountId: string, source: str
       continue;
     }
     insertedAt.push(stmts.length);
-    const ruleId = `(SELECT id FROM rules WHERE user_id = ? AND account_id = ? AND active = 1 AND (
-      (scope = 'thread' AND value = ?) OR (scope = 'sender' AND value = ?) OR (scope = 'container' AND value = ?)
-    ) ORDER BY id LIMIT 1)`;
-    const ruleBinds = [OWNER_ID, accountId, it.threadKey, it.authorId, it.containerId];
     stmts.push(
       db
         .prepare(
@@ -222,6 +256,10 @@ export async function insertItems(db: D1Database, accountId: string, source: str
     for (const index of insertedAt) {
       if (saved[index]?.results[0]?.outcome === "skipped") result.skipped++;
       else result.added++;
+    }
+    for (const index of clearedAt) {
+      if (saved[index]?.results[0]?.outcome === "skipped") result.skipped++;
+      else result.reopened++;
     }
   }
   return result;
@@ -334,6 +372,19 @@ export async function drop(db: D1Database, id: number, reason: string | null, no
     db.prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, id, OWNER_ID),
   ]);
   await requireChanged(db, id, res[1]?.meta.changes, "item is already processed");
+}
+
+export async function clearImportedHistoryItems(db: D1Database, accountId: string, now = nowIso()): Promise<number> {
+  const eligible = "user_id = ? AND account_id = ? AND source = 'basecamp' AND state = 'open'";
+  const res = await db.batch([
+    db
+      .prepare(`INSERT INTO ledger (user_id, item_id, event, via, reason, at) SELECT user_id, id, 'dismissed', ?, ?, ? FROM items WHERE ${eligible}`)
+      .bind(IMPORTED_HISTORY_VIA, IMPORTED_HISTORY_REASON, now, OWNER_ID, accountId),
+    db
+      .prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`)
+      .bind(now, OWNER_ID, accountId),
+  ]);
+  return res[1]?.meta.changes ?? 0;
 }
 
 const SCOPE_COLUMN: Record<MuteScope, "thread_key" | "author_id" | "container_id"> = {

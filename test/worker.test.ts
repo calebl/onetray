@@ -7,8 +7,10 @@ import { createScheduledController, runDurableObjectAlarm, runInDurableObject, S
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pollerStub, type AccountPoller } from "../src/account";
+import { IMPORTED_HISTORY_REASON, insertItems } from "../src/db";
 import worker from "../src/index";
-import { comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
+import type { NewItem } from "../src/items";
+import { ACCOUNT, comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
 const ORIGIN = "https://onetray.app";
@@ -667,6 +669,99 @@ describe("Basecamp sign-in and the poller", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM items").first())!.n).toBe(0);
     expect((await stub().status()).connected).toBe(false);
     expect(await runDurableObjectAlarm(stub())).toBe(false);
+  });
+});
+
+describe("only unread notifications reach the tray", () => {
+  const historyItem = (key: string, thread: number): NewItem => ({
+    externalKey: key,
+    kind: "assignment",
+    kindLabel: "assigned you",
+    accountLabel: "Honcho Design",
+    authorId: "2002",
+    authorName: "Jane Doe",
+    authorEmail: "jane@corp.example",
+    authorRole: "team",
+    title: `old ${key}`,
+    text: "",
+    textIsExcerpt: true,
+    url: null,
+    containerId: String(PROJECT),
+    containerName: "The Leto Laptop",
+    threadKey: `basecamp:${ACCOUNT}:${PROJECT}:${thread}`,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  const itemState = async (key: string) =>
+    env.DB.prepare("SELECT id, state, outcome FROM items WHERE external_key = ?").bind(key).first<{ id: number; state: string; outcome: string | null }>();
+
+  it("never imports the account's read history on the first read", async () => {
+    bc.unreads = [note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
+    bc.reads = [note(1, { type: "Assignment", thread: 10, unread: false }), note(2, { thread: 20, anchor: 21, unread: false })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const data = (await (await call("/api/items?view=open")).json()) as { items: Array<{ title: string }> };
+    expect(data.items.map((i) => i.title)).toEqual(["Ship the deck"]);
+  });
+
+  it("refuses imported-history clearing when the account is not polling", async () => {
+    await signIn();
+    await stub().disconnect();
+    const response = await call(`/api/accounts/${ACCOUNT_ID}/clear-imported-history`, { method: "POST", body: "{}" });
+    expect(response.status).toBe(409);
+  });
+
+  it("clears imported history through the account action and reopens only current unread items", async () => {
+    bc.unreads = [
+      note(3, { type: "Assignment", thread: 30, title: "Ship the deck" }),
+      note(4, { thread: 40, anchor: 41 }),
+    ];
+    bc.setComments(40, [comment(41, { parent: 40 })]);
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [
+      historyItem("reading:1:old", 10),
+      historyItem("reading:2:deferred", 20),
+      historyItem("reading:5:done", 50),
+    ]);
+    const deferred = (await itemState("reading:2:deferred"))!;
+    expect((await call(`/api/items/${deferred.id}/defer`, { method: "POST", body: JSON.stringify({ until: new Date(Date.now() + 86400000).toISOString() }) })).status).toBe(200);
+    const done = (await itemState("reading:5:done"))!;
+    expect((await call(`/api/items/${done.id}/done`, { method: "POST", body: "{}" })).status).toBe(200);
+    bc.calls = [];
+
+    const cleared = await call(`/api/accounts/${ACCOUNT_ID}/clear-imported-history`, { method: "POST", body: "{}" });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, cleared: 3 });
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
+    expect(await itemState("reading:2:deferred")).toMatchObject({ state: "deferred" });
+    expect(await itemState("reading:5:done")).toMatchObject({ state: "processed", outcome: "done" });
+    expect(bc.calls.filter((request) => !request.startsWith("GET "))).toEqual([]);
+
+    await runDurableObjectAlarm(stub());
+
+    expect(bc.calls.filter((request) => !request.startsWith("GET "))).toEqual([]);
+    expect(await itemState("reading:3:2026-12-10T10:00:01.000Z")).toMatchObject({ state: "open", outcome: null });
+    expect(await itemState("comment:41")).toMatchObject({ state: "open", outcome: null });
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
+    const current = (await itemState("comment:41"))!;
+    const currentDetail = (await (await call(`/api/items/${current.id}`)).json()) as { ledger: Array<{ event: string; via: string | null; reason: string | null }> };
+    expect(currentDetail.ledger.map((line) => [line.event, line.via, line.reason])).toEqual([
+      ["received", null, null],
+      ["dismissed", "clear-history", IMPORTED_HISTORY_REASON],
+      ["reopened", "source", null],
+    ]);
+    const old = (await itemState("reading:1:old"))!;
+    expect((await call(`/api/items/${old.id}/undo`, { method: "POST", body: "{}" })).status).toBe(200);
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "open", outcome: null });
+
+    const again = await call(`/api/accounts/${ACCOUNT_ID}/clear-imported-history`, { method: "POST", body: "{}" });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ ok: true, cleared: 3 });
+    await runDurableObjectAlarm(stub());
+    expect(await itemState("reading:3:2026-12-10T10:00:01.000Z")).toMatchObject({ state: "open", outcome: null });
+    expect(await itemState("comment:41")).toMatchObject({ state: "open", outcome: null });
+    expect(await itemState("reading:1:old")).toMatchObject({ state: "processed", outcome: "dismissed" });
   });
 });
 

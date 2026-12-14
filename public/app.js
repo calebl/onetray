@@ -1,6 +1,8 @@
 // onetray's screen: one list, oldest first, with Open / Deferred / Processed and a source filter.
 // Every value from a source is put on the page as text (textContent), never as HTML.
 
+import { basecampConnectState, canClearImportedHistory, liveBasecamp } from "./accounts-view.js";
+
 const $ = (sel, el = document) => el.querySelector(sel);
 const SOURCE_MARK = { basecamp: "BC", github: "GH", gmail: "M", slack: "SL" };
 const SOURCE_NAME = { basecamp: "Basecamp", github: "GitHub", gmail: "Email", slack: "Slack" };
@@ -328,8 +330,9 @@ async function checkAccounts(generation) {
 let settingsCache = null;
 
 /** The Basecamp app the owner registers once at Launchpad, entered here: no environment variables, no deploy. */
-async function basecampSetup() {
+async function basecampSetup(accounts) {
   const s = settingsCache;
+  const connectState = basecampConnectState(s, accounts);
   const id = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "Client ID", placeholder: "Client ID", value: s.basecamp.client_id || "" });
   const secret = el("input", { type: "password", autocomplete: "off", "aria-label": "Client secret", placeholder: "Client secret" });
   const msg = el("div", { class: "meta" });
@@ -349,14 +352,18 @@ async function basecampSetup() {
     el("li", {}, "Paste its client ID and secret here. The secret is sealed before it is stored and never shown again."),
     el("li", {}, "Connect Basecamp and approve as yourself."),
   );
-  const connect = s.basecamp.configured
-    ? el("a", { href: "/oauth/basecamp/start", class: "btn primary" }, "Connect Basecamp")
-    : el("button", { disabled: true, title: "Enter the Basecamp app first" }, "Connect Basecamp");
+  const connect = {
+    setup: () => el("button", { disabled: true, title: "Enter the Basecamp app first" }, "Connect Basecamp"),
+    connect: () => el("a", { href: "/oauth/basecamp/start", class: "btn primary" }, "Connect Basecamp"),
+    connected: () => null,
+  }[connectState]();
+  const connected = liveBasecamp(accounts).map((a) => a.label).join(", ");
   return el("div", { class: "card" },
     el("h3", {}, "Basecamp"),
     s.basecamp.configured ? el("div", { class: "meta" }, `App entered (client ID ${s.basecamp.client_id}).`) : steps,
+    connected ? el("div", { class: "meta" }, `Connected: ${connected}.`) : null,
     s.basecamp.configured ? null : form,
-    el("div", { class: "actions" }, connect),
+    connect ? el("div", { class: "actions" }, connect) : null,
   );
 }
 
@@ -393,6 +400,13 @@ async function loadAccounts(generation = ++state.loadGeneration) {
           if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
           await registerWebhooks(a.id);
         } }, "Register wake webhooks"));
+        if (canClearImportedHistory(a)) {
+          acts.push(el("button", { class: "danger", onclick: async () => {
+            if (!confirm("Clear imported history? Open items from this Basecamp sign-in move to Processed. Deferred and already-processed items stay as they are. The next sync brings back only what is unread now.")) return;
+            const result = await act(a.id, "clear-imported-history");
+            if (result) alert(`${result.cleared} open item(s) cleared. Current unread items will return on the next sync.`);
+          } }, "Clear imported history"));
+        }
       }
       acts.push(el("a", { href: "/oauth/basecamp/start", class: a.status === "reauth" ? "btn primary" : "btn" }, a.status === "disconnected" ? "Connect again" : "Sign in again"));
       if (a.status !== "disconnected") {
@@ -424,7 +438,7 @@ async function loadAccounts(generation = ++state.loadGeneration) {
     box.replaceChildren(
       el("h2", {}, "Accounts"),
       ...cards,
-      await basecampSetup(),
+      await basecampSetup(accounts),
       el("h2", {}, "Agent seats"),
       agentSeats(settingsCache),
       el("h2", {}, "Status"),
