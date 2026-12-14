@@ -146,18 +146,19 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
 - **Unchanged** notifications read nothing more.
 - **A changed notification that points at a thread** (a comment or @mention, a Campfire, a
   Ping) runs one bounded read of that thread, and each fetched new comment or line becomes its own item. Each
-  thread keeps its own cursor (the newest comment or line id read there). On a first read,
-  `readable_identifier` names the notification's readable entry and `unread_count` extends the
-  boundary to earlier unread entries; later reads start at the saved thread cursor. A first read
-  for a notification that names no entry starts at when it became unread (with
+  thread keeps its own cursor (the newest comment or line id read there). On a notification's first
+  read, `readable_identifier` names its readable entry and `unread_count` extends the boundary to
+  earlier unread entries, even when a sibling notification retains the thread cursor; later reads
+  of that notification start at the saved thread cursor. A first read for a notification that names
+  no entry starts at when it became unread (with
   basecamp-mate's 60-second slack). The owner's own comments
   and lines are read past and never listed.
 - **Mentions.** A comment or line that @mentions the owner, or one a mention notification names,
   is a `mention`. A mention notification for a comment already listed lists it again under the
   same key, which upgrades the stored item to a mention instead of adding a second one.
 - **Thread pages.** Comments are read oldest first for up to 20 pages; chat lines are read
-  newest first for up to four pages or until the saved cursor is reached. If a capped comment read
-  does not reach the notification's anchor, its historical prefix is not listed; the notification and
+  newest first for up to four pages, stopping at the saved cursor on later reads. If a capped
+  comment read does not reach the notification's anchor, its historical prefix is not listed; the notification and
   a visible “more in this thread than onetray read - open in Basecamp” handoff are listed instead.
   Otherwise fetched entries become items and a capped read adds the same handoff. Entries omitted
   beyond the cap are read in Basecamp through that handoff, not delivered as separate tray items.

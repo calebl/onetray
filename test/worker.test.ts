@@ -10,7 +10,7 @@ import { pollerStub, type AccountPoller } from "../src/account";
 import { IMPORTED_HISTORY_REASON, insertItems } from "../src/db";
 import worker from "../src/index";
 import type { NewItem } from "../src/items";
-import { ACCOUNT, comment, FakeBasecamp, IDENTITY, note, OWNER, PROJECT } from "./fake-basecamp";
+import { ACCOUNT, comment, FakeBasecamp, IDENTITY, line, note, OWNER, PROJECT } from "./fake-basecamp";
 import { resetDb } from "./reset";
 
 const ORIGIN = "https://onetray.app";
@@ -693,7 +693,10 @@ describe("only unread notifications reach the tray", () => {
   });
   const itemState = async (key: string) =>
     env.DB.prepare("SELECT id, state, outcome FROM items WHERE external_key = ?").bind(key).first<{ id: number; state: string; outcome: string | null }>();
-
+  const openKeys = async () => {
+    const data = (await (await call("/api/items?view=open")).json()) as { items: Array<{ external_key: string }> };
+    return data.items.map((item) => item.external_key);
+  };
   it("never imports the account's read history on the first read", async () => {
     bc.unreads = [note(3, { type: "Assignment", thread: 30, title: "Ship the deck" })];
     bc.reads = [note(1, { type: "Assignment", thread: 10, unread: false }), note(2, { thread: 20, anchor: 21, unread: false })];
@@ -702,6 +705,73 @@ describe("only unread notifications reach the tray", () => {
     await runDurableObjectAlarm(stub());
     const data = (await (await call("/api/items?view=open")).json()) as { items: Array<{ title: string }> };
     expect(data.items.map((i) => i.title)).toEqual(["Ship the deck"]);
+  });
+
+  it("does not import activity read in Basecamp before a notification becomes unread again", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const initiallyUnread = await openKeys();
+
+    bc.unreads = [];
+    bc.reads = [note(2, { thread: 20, anchor: 21, unread: false, at: "2026-12-10T11:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 })]);
+    await runDurableObjectAlarm(stub());
+    const afterBasecampRead = await openKeys();
+
+    bc.reads = [];
+    bc.unreads = [note(2, { thread: 20, anchor: 30, at: "2026-12-10T12:00:00.000Z" })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 }), comment(30, { parent: 20 })]);
+    await runDurableObjectAlarm(stub());
+    const afterUnreadAgain = await openKeys();
+
+    expect(initiallyUnread).toEqual(["comment:21"]);
+    expect(afterBasecampRead).toEqual(["comment:21"]);
+    expect(afterUnreadAgain).toEqual(["comment:21", "comment:30"]);
+  });
+
+  it("uses the re-unread notification's anchor when a sibling keeps the thread unread", async () => {
+    bc.unreads = [note(2, { thread: 20, anchor: 21 }), note(3, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 })]);
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    const initiallyUnread = await openKeys();
+
+    bc.unreads = [note(3, { thread: 20, anchor: 21 })];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 })]);
+    await runDurableObjectAlarm(stub());
+    const whileSiblingRemains = await openKeys();
+
+    bc.unreads = [
+      note(3, { thread: 20, anchor: 21 }),
+      note(2, { thread: 20, anchor: 30, at: "2026-12-10T12:00:00.000Z" }),
+    ];
+    bc.setComments(20, [comment(21, { parent: 20 }), comment(29, { parent: 20 }), comment(30, { parent: 20 })]);
+    await runDurableObjectAlarm(stub());
+    const afterUnreadAgain = await openKeys();
+
+    expect(initiallyUnread).toEqual(["comment:21"]);
+    expect(whileSiblingRemains).toEqual(["comment:21"]);
+    expect(afterUnreadAgain).toEqual(["comment:21", "comment:30"]);
+  });
+
+  it("reads each sibling chat notification from its own cursor boundary", async () => {
+    bc.unreads = [note(5, { type: "Chat", thread: 77, anchor: 200, path: "chats", section: "chats" })];
+    bc.setLines(77, [line(200)]);
+    await signIn();
+    await runDurableObjectAlarm(stub());
+
+    bc.pageSize = 2;
+    bc.unreads = [
+      note(5, { type: "Chat", thread: 77, anchor: 250, path: "chats", section: "chats", at: "2026-12-10T11:00:00.000Z" }),
+      note(6, { type: "Chat", thread: 77, anchor: 150, path: "chats", section: "chats", at: "2026-12-10T12:00:00.000Z" }),
+    ];
+    bc.setLines(77, [150, 175, 200, 225, 250].map((id) => line(id)));
+    await runDurableObjectAlarm(stub());
+
+    const keys = await openKeys();
+    expect([...keys].sort()).toEqual(["line:150", "line:175", "line:200", "line:225", "line:250"]);
   });
 
   it("refuses imported-history clearing when the account is not polling", async () => {
