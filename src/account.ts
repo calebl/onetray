@@ -6,6 +6,9 @@
  *
  * Every read: refresh the token when it is near expiry, check the grant still resolves to the person who
  * connected it (the identity check), read each seat, save its items to D1, and only then advance its cursors.
+ *
+ * A poller acts only for the user its account id names (`<user_id>~...`): every D1 read and write is that
+ * user's, and the identity check compares against that user's `users.email`. Once their row is gone, it halts.
  */
 import { DurableObject } from "cloudflare:workers";
 import { BasecampApi, BasecampError, BudgetSpent } from "./basecamp/api";
@@ -16,6 +19,7 @@ import { seal, unseal } from "./crypto";
 import { clearImportedHistoryItems, insertItems, setAccountStatus, upsertAccount, VerbError } from "./db";
 import type { Env } from "./env";
 import { agentEmails, basecampApp } from "./settings";
+import { userEmail, userOfAccount } from "./users";
 
 export const POLL_MS = 30_000;
 export const MAX_SEATS = 10;
@@ -128,9 +132,9 @@ export class AccountPoller extends DurableObject<Env> {
     return grant;
   }
 
-  /** A new access token from the refresh token, with the Basecamp app the owner entered on the Accounts page. */
-  private async refresh(grant: Grant): Promise<Grant> {
-    const app = await basecampApp(this.env);
+  /** A new access token from the refresh token, with the Basecamp app the account's user entered on the Accounts page. */
+  private async refresh(meta: Meta, grant: Grant): Promise<Grant> {
+    const app = await basecampApp(this.env, userOfAccount(meta.accountId));
     if (!app) throw new Error("the Basecamp app is not set up on the Accounts page");
     return this.saveGrant(await refreshToken(this.env, app, grant.refresh!), grant.refresh);
   }
@@ -160,7 +164,7 @@ export class AccountPoller extends DurableObject<Env> {
     return this.serialize(async () => {
       const pending = await this.ctx.storage.get<PendingSignIn>("pending-signin");
       if (!pending || pending.attempt !== attempt) throw new Error("this sign-in attempt was superseded");
-      await upsertAccount(this.env.DB, {
+      await upsertAccount(this.env.DB, userOfAccount(pending.accountId), {
         id: pending.accountId,
         source: "basecamp",
         identityId: pending.identityId,
@@ -266,7 +270,7 @@ export class AccountPoller extends DurableObject<Env> {
       if (!meta || !(await this.ctx.storage.get<string>("grant"))) throw new VerbError("account is not connected", 409);
       if (meta.halted) throw new VerbError("account is not polling", 409);
       for (const seat of meta.seats) await this.ctx.storage.delete(`seat:${seat.accountId}`);
-      const cleared = await clearImportedHistoryItems(this.env.DB, meta.accountId);
+      const cleared = await clearImportedHistoryItems(this.env.DB, userOfAccount(meta.accountId), meta.accountId);
       await this.ctx.storage.setAlarm(Date.now() + 1000);
       return cleared;
     });
@@ -296,6 +300,7 @@ export class AccountPoller extends DurableObject<Env> {
     if (!meta || meta.halted || !(await this.active(revision))) return null;
     const db = this.env.DB;
     const id = meta.accountId;
+    const userId = userOfAccount(id);
     let grant: Grant;
     try {
       grant = await this.grant();
@@ -306,7 +311,7 @@ export class AccountPoller extends DurableObject<Env> {
     }
     try {
       if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) {
-        grant = await this.refresh(grant);
+        grant = await this.refresh(meta, grant);
         if (!(await this.active(revision))) return null;
         meta.checkedAt = 0; // a new token: check who it is now
       }
@@ -328,7 +333,7 @@ export class AccountPoller extends DurableObject<Env> {
         if (!(await this.active(revision))) return null;
         const res = await readSeat(api, seat, state, { agentEmails: agents });
         if (!(await this.active(revision))) return null;
-        const ins = await insertItems(db, id, "basecamp", res.items); // save first ...
+        const ins = await insertItems(db, userId, id, "basecamp", res.items); // save first ...
         if (!(await this.active(revision))) return null;
         await this.ctx.storage.put(key, res.state); // ... then advance
         pending += res.pending;
@@ -344,7 +349,7 @@ export class AccountPoller extends DurableObject<Env> {
       if (!(await this.active(revision))) return null;
       await this.ctx.storage.put("meta", meta);
       if (!(await this.active(revision))) return null;
-      await setAccountStatus(db, id, "ok", notes.length ? notes.join("; ").slice(0, 500) : null);
+      await setAccountStatus(db, userId, id, "ok", notes.length ? notes.join("; ").slice(0, 500) : null);
       return pending > 0 ? 10_000 : POLL_MS;
     } catch (e) {
       if (!(await this.active(revision))) return null;
@@ -352,7 +357,7 @@ export class AccountPoller extends DurableObject<Env> {
       if (e instanceof BasecampError && e.status === 401) {
         if (grant.refresh && !meta.lastCause?.startsWith("401")) {
           try {
-            await this.refresh(grant);
+            await this.refresh(meta, grant);
             if (!(await this.active(revision))) return null;
             meta.checkedAt = 0;
             return this.fail(meta, "error", "401: token refreshed, reading again", 2000, revision);
@@ -376,11 +381,15 @@ export class AccountPoller extends DurableObject<Env> {
   }
 
   private async verifyIdentity(meta: Meta, api: BasecampApi, force: boolean, revision: number): Promise<string[] | null> {
-    const agents = await agentEmails(this.env);
+    const userId = userOfAccount(meta.accountId);
+    const [expected, agents] = await Promise.all([userEmail(this.env.DB, userId), agentEmails(this.env, userId)]);
     if (!(await this.active(revision))) return null;
-    const expected = this.env.OWNER_EMAIL?.trim().toLowerCase() ?? "";
-    if (!expected || meta.identityEmail?.toLowerCase() !== expected || agents.includes(expected)) {
-      await this.halt(meta, `this sign-in must belong to ${expected || "the Access owner"}; sign in again`, revision);
+    if (!expected) {
+      await this.halt(meta, "this sign-in's onetray user no longer exists", revision);
+      return null;
+    }
+    if (meta.identityEmail?.toLowerCase() !== expected || agents.includes(expected)) {
+      await this.halt(meta, `this sign-in must belong to ${expected}; sign in again`, revision);
       return null;
     }
     if (force || Date.now() - meta.checkedAt > IDENTITY_EVERY_MS) {
@@ -412,11 +421,11 @@ export class AccountPoller extends DurableObject<Env> {
     meta.lastCause = cause;
     await this.ctx.storage.put("meta", meta);
     if (!(await this.active(revision))) return null;
-    await setAccountStatus(this.env.DB, meta.accountId, status, cause);
+    await setAccountStatus(this.env.DB, userOfAccount(meta.accountId), meta.accountId, status, cause);
     return retryMs;
   }
 
-  /** The grant no longer reads as the owner who connected it: do nothing until they sign in again. */
+  /** The grant no longer reads as the user who connected it (or that user is gone): do nothing until they sign in again. */
   private async halt(meta: Meta, why: string, revision: number): Promise<null> {
     if (!(await this.active(revision))) return null;
     console.log(`${meta.accountId}: halted: ${why}`);
@@ -424,7 +433,7 @@ export class AccountPoller extends DurableObject<Env> {
     meta.lastCause = why;
     await this.ctx.storage.put("meta", meta);
     if (!(await this.active(revision))) return null;
-    await setAccountStatus(this.env.DB, meta.accountId, "reauth", why);
+    await setAccountStatus(this.env.DB, userOfAccount(meta.accountId), meta.accountId, "reauth", why);
     return null;
   }
 
@@ -439,7 +448,7 @@ export class AccountPoller extends DurableObject<Env> {
       if (!meta || meta.halted || !(await this.active(revision))) throw new Error("account is not connected");
       let grant = await this.grant();
       if (grant.refresh && grant.expiresAt - Date.now() < REFRESH_BEFORE_MS) {
-        grant = await this.refresh(grant);
+        grant = await this.refresh(meta, grant);
         if (!(await this.active(revision))) throw new Error("account is not connected");
       }
       const api = new BasecampApi(grant.access, this.env.USER_AGENT, WEBHOOK_BUDGET);

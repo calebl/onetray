@@ -248,8 +248,9 @@ forgets its grant but before D1 records it, the Accounts page or next cron sweep
 as disconnected.
 
 Cloudflare Access protects the site; the Worker also verifies the Access JWT itself (RS256
-against the team's keys, issuer, audience, expiry) and requires its email to equal
-`OWNER_EMAIL`. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
+against the team's keys, issuer, audience, expiry) and requires its email to belong to a row in
+`users`; the owner's row is created from `OWNER_EMAIL` the first time it signs in, and no email is
+ever rewritten. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
 `/hooks/*` must bypass Access (Basecamp cannot sign in) and is checked by its random path
 segment. Writes to `/api/*` must be JSON and same-origin.
 

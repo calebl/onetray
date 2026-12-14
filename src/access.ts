@@ -1,12 +1,14 @@
 /**
  * Who is asking: the Cloudflare Access JWT (Cf-Access-Jwt-Assertion), verified here against the team's
- * signing keys (RS256), its issuer, audience and expiry, and then its email against OWNER_EMAIL.
+ * signing keys (RS256), its issuer, audience and expiry, and then its email against the `users` table.
  * Fails closed: with ACCESS_AUD or OWNER_EMAIL unset, nobody is let in.
  */
 import type { Env } from "./env";
+import { bootstrapOwner, userByEmail } from "./users";
 import { fromBase64 } from "./util";
 
 export interface Viewer {
+  userId: string;
   email: string;
 }
 
@@ -88,20 +90,30 @@ function isLocal(request: Request): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
 }
 
-/** The owner, when the request carries a valid Access identity for OWNER_EMAIL; otherwise null. */
-export async function viewer(request: Request, env: Env, fetchKeys?: KeyFetcher): Promise<Viewer | null> {
-  const owner = (env.OWNER_EMAIL || "").trim().toLowerCase();
-  if (!owner) return null;
-  if (env.DEV_ALLOW_LOCAL === "1" && isLocal(request)) return { email: owner };
-  if (!env.ACCESS_AUD || !env.ACCESS_TEAM_DOMAIN) return null;
+/** The verified Access email, lower-case, or "" when the request carries no valid identity. */
+async function accessEmail(request: Request, env: Env, owner: string, fetchKeys?: KeyFetcher): Promise<string> {
+  if (env.DEV_ALLOW_LOCAL === "1" && isLocal(request)) return owner;
+  if (!env.ACCESS_AUD || !env.ACCESS_TEAM_DOMAIN) return "";
   const token = request.headers.get("cf-access-jwt-assertion");
-  if (!token) return null;
+  if (!token) return "";
   let claims: Record<string, unknown> | null;
   try {
     claims = await verifyAccessJwt(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD, fetchKeys);
   } catch {
-    return null;
+    return "";
   }
-  const email = typeof claims?.email === "string" ? claims.email.toLowerCase() : "";
-  return email && email === owner ? { email } : null;
+  return typeof claims?.email === "string" ? claims.email.trim().toLowerCase() : "";
+}
+
+/**
+ * The user a valid Access identity signs in as: the `users` row with that email. The owner's row is created
+ * from OWNER_EMAIL the first time it signs in. Any other email, or no valid identity, is null.
+ */
+export async function viewer(request: Request, env: Env, fetchKeys?: KeyFetcher): Promise<Viewer | null> {
+  const owner = (env.OWNER_EMAIL || "").trim().toLowerCase();
+  if (!owner) return null;
+  const email = await accessEmail(request, env, owner, fetchKeys);
+  if (!email) return null;
+  const user = (await userByEmail(env.DB, email)) ?? (email === owner ? await bootstrapOwner(env.DB, owner) : null);
+  return user ? { userId: user.id, email: user.email.trim().toLowerCase() } : null;
 }

@@ -719,7 +719,7 @@ describe("only unread notifications reach the tray", () => {
     bc.setComments(40, [comment(41, { parent: 40 })]);
     await signIn();
     await runDurableObjectAlarm(stub());
-    await insertItems(env.DB, ACCOUNT_ID, "basecamp", [
+    await insertItems(env.DB, "owner", ACCOUNT_ID, "basecamp", [
       historyItem("reading:1:old", 10),
       historyItem("reading:2:deferred", 20),
       historyItem("reading:5:done", 50),

@@ -17,7 +17,7 @@ The owner never sets these:
 
 | Secret | What |
 | --- | --- |
-| `OWNER_EMAIL` | the one email the Worker accepts from Access (must match the Access policy) |
+| `OWNER_EMAIL` | the owner's email: the Worker creates the owner's user from it on first sign-in (must match the Access policy) |
 | `ACCESS_AUD` | the `onetray` Access application's audience tag |
 | `TOKEN_KEY` | base64 of 32 random bytes; seals every stored token and the OAuth app secrets entered in the app. |
 

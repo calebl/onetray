@@ -1,9 +1,11 @@
 /**
  * D1: accounts, items, the append-only ledger, mute rules, and the grouping inputs.
  * Every write that belongs together goes in one db.batch(), which D1 runs as one transaction.
+ * Every function acts for one user, named by its required `userId`; the only exceptions say "AllUsers" or
+ * "AnyUser" in their names and serve the callers that have no viewer (webhooks and the cron).
  */
-import { OWNER_ID } from "./env";
 import { extractLinks, type NewItem } from "./items";
+import { isUserId, userOfAccount } from "./users";
 import { nowIso } from "./util";
 
 export type View = "open" | "deferred" | "processed";
@@ -53,19 +55,14 @@ export interface ItemRow {
   processed_at: string | null;
 }
 
-export function accountId(source: string, identityId: string, userId = OWNER_ID): string {
+export function accountId(userId: string, source: string, identityId: string): string {
+  if (!isUserId(userId)) throw new Error("a user id must be set and must not contain '~'");
   return `${userId}~${source}-${identityId}`;
-}
-
-export async function ensureOwner(db: D1Database, email: string): Promise<void> {
-  await db
-    .prepare("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET email = excluded.email")
-    .bind(OWNER_ID, email.toLowerCase(), nowIso())
-    .run();
 }
 
 export async function upsertAccount(
   db: D1Database,
+  userId: string,
   a: { id: string; source: string; identityId: string; identityName: string | null; identityEmail: string | null; label: string; hookPath: string },
 ): Promise<void> {
   const now = nowIso();
@@ -77,11 +74,11 @@ export async function upsertAccount(
          label = excluded.label, status = 'ok', status_detail = NULL, connected_at = excluded.connected_at,
          disconnected_at = NULL, hook_path = COALESCE(accounts.hook_path, excluded.hook_path)`,
     )
-    .bind(a.id, OWNER_ID, a.source, a.identityId, a.identityName, a.identityEmail, a.label, now, a.hookPath)
+    .bind(a.id, userId, a.source, a.identityId, a.identityName, a.identityEmail, a.label, now, a.hookPath)
     .run();
 }
 
-export async function restoreAccount(db: D1Database, account: AccountRow): Promise<void> {
+export async function restoreAccount(db: D1Database, userId: string, account: AccountRow): Promise<void> {
   await db
     .prepare(
       `UPDATE accounts SET identity_name = ?, identity_email = ?, label = ?, status = ?, status_detail = ?, last_ok_at = ?,
@@ -89,43 +86,54 @@ export async function restoreAccount(db: D1Database, account: AccountRow): Promi
     )
     .bind(
       account.identity_name, account.identity_email, account.label, account.status, account.status_detail, account.last_ok_at,
-      account.last_error_at, account.connected_at, account.disconnected_at, account.hook_path, account.id, account.user_id,
+      account.last_error_at, account.connected_at, account.disconnected_at, account.hook_path, account.id, userId,
     )
     .run();
 }
 
-export async function deleteAccount(db: D1Database, id: string): Promise<void> {
-  await db.prepare("DELETE FROM accounts WHERE id = ? AND user_id = ?").bind(id, OWNER_ID).run();
+export async function deleteAccount(db: D1Database, userId: string, id: string): Promise<void> {
+  await db.prepare("DELETE FROM accounts WHERE id = ? AND user_id = ?").bind(id, userId).run();
 }
 
-export async function getAccount(db: D1Database, id: string): Promise<AccountRow | null> {
-  return db.prepare("SELECT * FROM accounts WHERE id = ? AND user_id = ?").bind(id, OWNER_ID).first<AccountRow>();
+export async function getAccount(db: D1Database, userId: string, id: string): Promise<AccountRow | null> {
+  return db.prepare("SELECT * FROM accounts WHERE id = ? AND user_id = ?").bind(id, userId).first<AccountRow>();
 }
 
-export async function listAccounts(db: D1Database): Promise<AccountRow[]> {
-  const r = await db.prepare("SELECT * FROM accounts WHERE user_id = ? ORDER BY connected_at").bind(OWNER_ID).all<AccountRow>();
+/** Unscoped, for a webhook (which has no viewer): the account with this id, whoever's it is. */
+export async function getAccountAnyUser(db: D1Database, id: string): Promise<AccountRow | null> {
+  return db.prepare("SELECT * FROM accounts WHERE id = ?").bind(id).first<AccountRow>();
+}
+
+export async function listAccounts(db: D1Database, userId: string): Promise<AccountRow[]> {
+  const r = await db.prepare("SELECT * FROM accounts WHERE user_id = ? ORDER BY connected_at").bind(userId).all<AccountRow>();
+  return r.results;
+}
+
+/** Unscoped, for the cron (which has no viewer): every user's accounts. */
+export async function listAccountsAllUsers(db: D1Database): Promise<AccountRow[]> {
+  const r = await db.prepare("SELECT * FROM accounts ORDER BY user_id, connected_at").all<AccountRow>();
   return r.results;
 }
 
 /** 'ok' records a good read; anything else records the cause in one line (never a token). */
-export async function setAccountStatus(db: D1Database, id: string, status: string, detail: string | null, at = nowIso()): Promise<void> {
+export async function setAccountStatus(db: D1Database, userId: string, id: string, status: string, detail: string | null, at = nowIso()): Promise<void> {
   if (status === "ok") {
     await db
       .prepare("UPDATE accounts SET status = 'ok', status_detail = ?, last_ok_at = ? WHERE id = ? AND user_id = ? AND status <> 'disconnected'")
-      .bind(detail, at, id, OWNER_ID)
+      .bind(detail, at, id, userId)
       .run();
   } else {
     await db
       .prepare("UPDATE accounts SET status = ?, status_detail = ?, last_error_at = ? WHERE id = ? AND user_id = ? AND status <> 'disconnected'")
-      .bind(status, detail, at, id, OWNER_ID)
+      .bind(status, detail, at, id, userId)
       .run();
   }
 }
 
-export async function markDisconnected(db: D1Database, id: string): Promise<void> {
+export async function markDisconnected(db: D1Database, userId: string, id: string): Promise<void> {
   await db
     .prepare("UPDATE accounts SET status = 'disconnected', status_detail = NULL, disconnected_at = ? WHERE id = ? AND user_id = ?")
-    .bind(nowIso(), id, OWNER_ID)
+    .bind(nowIso(), id, userId)
     .run();
 }
 
@@ -145,8 +153,9 @@ export const IMPORTED_HISTORY_VIA = "clear-history";
  * notification calls a mention becomes a mention. An item a mute rule matches is stored straight into
  * Processed with a `skipped` ledger line.
  */
-export async function insertItems(db: D1Database, accountId: string, source: string, items: NewItem[], now = nowIso()): Promise<InsertResult> {
+export async function insertItems(db: D1Database, userId: string, accountId: string, source: string, items: NewItem[], now = nowIso()): Promise<InsertResult> {
   const result: InsertResult = { added: 0, skipped: 0, upgraded: 0, reopened: 0 };
+  if (userOfAccount(accountId) !== userId) throw new Error("the account belongs to another user");
   if (items.length === 0) return result;
   const unique = new Map<string, NewItem>();
   for (const it of items) {
@@ -177,7 +186,7 @@ export async function insertItems(db: D1Database, accountId: string, source: str
     const ruleId = `(SELECT id FROM rules WHERE user_id = ? AND account_id = ? AND active = 1 AND (
       (scope = 'thread' AND value = ?) OR (scope = 'sender' AND value = ?) OR (scope = 'container' AND value = ?)
     ) ORDER BY id LIMIT 1)`;
-    const ruleBinds = [OWNER_ID, accountId, it.threadKey, it.authorId, it.containerId];
+    const ruleBinds = [userId, accountId, it.threadKey, it.authorId, it.containerId];
     const had = existing.get(it.externalKey);
     if (had !== undefined) {
       if (had.cleared) {
@@ -193,13 +202,13 @@ export async function insertItems(db: D1Database, accountId: string, source: str
             .bind(...ruleBinds, ...ruleBinds, ...ruleBinds, now, accountId, it.externalKey),
           db
             .prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT ?, ${idOf}, 'reopened', 'source', ? WHERE ${ruleId} IS NULL`)
-            .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
+            .bind(userId, accountId, it.externalKey, now, ...ruleBinds),
           db
             .prepare(
               `INSERT INTO ledger (user_id, item_id, event, reason, rule_id, at)
                SELECT ?, ${idOf}, 'skipped', 'muted ' || label, id, ? FROM rules WHERE id = ${ruleId}`,
             )
-            .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
+            .bind(userId, accountId, it.externalKey, now, ...ruleBinds),
         );
       }
       if (it.kind === "mention" && had.kind !== "mention") {
@@ -224,29 +233,29 @@ export async function insertItems(db: D1Database, accountId: string, source: str
            RETURNING outcome`,
         )
         .bind(
-          OWNER_ID, accountId, source, it.accountLabel, it.externalKey, it.kind, it.kindLabel, it.authorId, it.authorName,
+          userId, accountId, source, it.accountLabel, it.externalKey, it.kind, it.kindLabel, it.authorId, it.authorName,
           it.authorEmail, it.authorRole, it.title, it.text, it.textIsExcerpt ? 1 : 0, it.url, it.containerId, it.containerName, it.threadKey, it.createdAt, now,
           ...ruleBinds, ...ruleBinds, ...ruleBinds, now,
         ),
-      db.prepare(`INSERT INTO ledger (user_id, item_id, event, at) VALUES (?, ${idOf}, 'received', ?)`).bind(OWNER_ID, accountId, it.externalKey, now),
+      db.prepare(`INSERT INTO ledger (user_id, item_id, event, at) VALUES (?, ${idOf}, 'received', ?)`).bind(userId, accountId, it.externalKey, now),
       db
         .prepare(
           `INSERT INTO ledger (user_id, item_id, event, reason, rule_id, at)
            SELECT ?, ${idOf}, 'skipped', 'muted ' || label, id, ? FROM rules
            WHERE id = ${ruleId}`,
         )
-        .bind(OWNER_ID, accountId, it.externalKey, now, ...ruleBinds),
+        .bind(userId, accountId, it.externalKey, now, ...ruleBinds),
     );
     for (const l of extractLinks(it.text, it.url)) {
       stmts.push(
-        db.prepare(`INSERT OR IGNORE INTO links (item_id, kind, value, user_id) VALUES (${idOf}, ?, ?, ?)`).bind(accountId, it.externalKey, l.kind, l.value, OWNER_ID),
+        db.prepare(`INSERT OR IGNORE INTO links (item_id, kind, value, user_id) VALUES (${idOf}, ?, ?, ?)`).bind(accountId, it.externalKey, l.kind, l.value, userId),
       );
     }
     if (it.authorId) {
       stmts.push(
         db
           .prepare(`INSERT OR IGNORE INTO people (item_id, role, source, person_id, name, email, user_id) VALUES (${idOf}, 'author', ?, ?, ?, ?, ?)`)
-          .bind(accountId, it.externalKey, source, it.authorId, it.authorName, it.authorEmail, OWNER_ID),
+          .bind(accountId, it.externalKey, source, it.authorId, it.authorName, it.authorEmail, userId),
       );
     }
   }
@@ -275,10 +284,10 @@ export interface ListQuery {
 
 const OPEN_WHERE = "(i.state = 'open' OR (i.state = 'deferred' AND i.defer_until <= ?))";
 
-export async function listItems(db: D1Database, query: ListQuery): Promise<ItemRow[]> {
+export async function listItems(db: D1Database, userId: string, query: ListQuery): Promise<ItemRow[]> {
   const now = query.now ?? nowIso();
   const where: string[] = ["i.user_id = ?"];
-  const binds: unknown[] = [OWNER_ID];
+  const binds: unknown[] = [userId];
   if (query.view === "open") {
     where.push(OPEN_WHERE);
     binds.push(now);
@@ -304,7 +313,7 @@ export async function listItems(db: D1Database, query: ListQuery): Promise<ItemR
   return r.results;
 }
 
-export async function counts(db: D1Database, now = nowIso()): Promise<Record<View, number>> {
+export async function counts(db: D1Database, userId: string, now = nowIso()): Promise<Record<View, number>> {
   const r = await db
     .prepare(
       `SELECT
@@ -313,13 +322,13 @@ export async function counts(db: D1Database, now = nowIso()): Promise<Record<Vie
          SUM(CASE WHEN i.state = 'processed' THEN 1 ELSE 0 END) AS processed
        FROM items i WHERE i.user_id = ?`,
     )
-    .bind(now, now, OWNER_ID)
+    .bind(now, now, userId)
     .first<Record<View, number | null>>();
   return { open: r?.open ?? 0, deferred: r?.deferred ?? 0, processed: r?.processed ?? 0 };
 }
 
-export async function getItem(db: D1Database, id: number): Promise<ItemRow | null> {
-  return db.prepare("SELECT * FROM items WHERE id = ? AND user_id = ?").bind(id, OWNER_ID).first<ItemRow>();
+export async function getItem(db: D1Database, userId: string, id: number): Promise<ItemRow | null> {
+  return db.prepare("SELECT * FROM items WHERE id = ? AND user_id = ?").bind(id, userId).first<ItemRow>();
 }
 
 export class VerbError extends Error {
@@ -331,58 +340,58 @@ export class VerbError extends Error {
   }
 }
 
-async function mustGet(db: D1Database, id: number): Promise<ItemRow> {
-  const it = await getItem(db, id);
+async function mustGet(db: D1Database, userId: string, id: number): Promise<ItemRow> {
+  const it = await getItem(db, userId, id);
   if (!it) throw new VerbError("no such item", 404);
   return it;
 }
 
-async function requireChanged(db: D1Database, id: number, changes: number | undefined, message: string): Promise<void> {
+async function requireChanged(db: D1Database, userId: string, id: number, changes: number | undefined, message: string): Promise<void> {
   if (changes) return;
-  await mustGet(db, id);
+  await mustGet(db, userId, id);
   throw new VerbError(message, 409);
 }
 
-export async function markDone(db: D1Database, id: number, via: "tray" | "source" = "tray", now = nowIso()): Promise<void> {
+export async function markDone(db: D1Database, userId: string, id: number, via: "tray" | "source" = "tray", now = nowIso()): Promise<void> {
   const eligible = "id = ? AND user_id = ? AND state IN ('open', 'deferred')";
   const res = await db.batch([
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'done', ?, ? FROM items WHERE ${eligible}`).bind(via, now, id, OWNER_ID),
-    db.prepare(`UPDATE items SET state = 'processed', outcome = 'done', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, id, OWNER_ID),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'done', ?, ? FROM items WHERE ${eligible}`).bind(via, now, id, userId),
+    db.prepare(`UPDATE items SET state = 'processed', outcome = 'done', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, id, userId),
   ]);
-  await requireChanged(db, id, res[1]?.meta.changes, "item is already processed");
+  await requireChanged(db, userId, id, res[1]?.meta.changes, "item is already processed");
 }
 
-export async function defer(db: D1Database, id: number, until: string, now = nowIso()): Promise<void> {
+export async function defer(db: D1Database, userId: string, id: number, until: string, now = nowIso()): Promise<void> {
   const t = Date.parse(until);
   if (Number.isNaN(t)) throw new VerbError("until must be a date and time");
   if (t <= Date.parse(now)) throw new VerbError("until must be in the future");
   const iso = new Date(t).toISOString();
   const eligible = "id = ? AND user_id = ? AND state IN ('open', 'deferred')";
   const res = await db.batch([
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, until, at) SELECT user_id, id, 'deferred', ?, ? FROM items WHERE ${eligible}`).bind(iso, now, id, OWNER_ID),
-    db.prepare(`UPDATE items SET state = 'deferred', outcome = NULL, defer_until = ?, processed_at = NULL WHERE ${eligible}`).bind(iso, id, OWNER_ID),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, until, at) SELECT user_id, id, 'deferred', ?, ? FROM items WHERE ${eligible}`).bind(iso, now, id, userId),
+    db.prepare(`UPDATE items SET state = 'deferred', outcome = NULL, defer_until = ?, processed_at = NULL WHERE ${eligible}`).bind(iso, id, userId),
   ]);
-  await requireChanged(db, id, res[1]?.meta.changes, "item is already processed");
+  await requireChanged(db, userId, id, res[1]?.meta.changes, "item is already processed");
 }
 
-export async function drop(db: D1Database, id: number, reason: string | null, now = nowIso()): Promise<void> {
+export async function drop(db: D1Database, userId: string, id: number, reason: string | null, now = nowIso()): Promise<void> {
   const eligible = "id = ? AND user_id = ? AND state IN ('open', 'deferred')";
   const res = await db.batch([
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, reason, at) SELECT user_id, id, 'dismissed', ?, ? FROM items WHERE ${eligible}`).bind(reason?.slice(0, 500) || null, now, id, OWNER_ID),
-    db.prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, id, OWNER_ID),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, reason, at) SELECT user_id, id, 'dismissed', ?, ? FROM items WHERE ${eligible}`).bind(reason?.slice(0, 500) || null, now, id, userId),
+    db.prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`).bind(now, id, userId),
   ]);
-  await requireChanged(db, id, res[1]?.meta.changes, "item is already processed");
+  await requireChanged(db, userId, id, res[1]?.meta.changes, "item is already processed");
 }
 
-export async function clearImportedHistoryItems(db: D1Database, accountId: string, now = nowIso()): Promise<number> {
+export async function clearImportedHistoryItems(db: D1Database, userId: string, accountId: string, now = nowIso()): Promise<number> {
   const eligible = "user_id = ? AND account_id = ? AND source = 'basecamp' AND state = 'open'";
   const res = await db.batch([
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, via, reason, at) SELECT user_id, id, 'dismissed', ?, ?, ? FROM items WHERE ${eligible}`)
-      .bind(IMPORTED_HISTORY_VIA, IMPORTED_HISTORY_REASON, now, OWNER_ID, accountId),
+      .bind(IMPORTED_HISTORY_VIA, IMPORTED_HISTORY_REASON, now, userId, accountId),
     db
       .prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`)
-      .bind(now, OWNER_ID, accountId),
+      .bind(now, userId, accountId),
   ]);
   return res[1]?.meta.changes ?? 0;
 }
@@ -394,8 +403,8 @@ const SCOPE_COLUMN: Record<MuteScope, "thread_key" | "author_id" | "container_id
 };
 
 /** Mute this thread, this sender, or this project: a rule, this item to Processed, and the open items it matches too. */
-export async function mute(db: D1Database, id: number, scope: MuteScope, now = nowIso()): Promise<{ ruleId: number; label: string; also: number }> {
-  const it = await mustGet(db, id);
+export async function mute(db: D1Database, userId: string, id: number, scope: MuteScope, now = nowIso()): Promise<{ ruleId: number; label: string; also: number }> {
+  const it = await mustGet(db, userId, id);
   const col = SCOPE_COLUMN[scope];
   if (!col) throw new VerbError("scope must be thread, sender or container");
   const value = it[col];
@@ -412,22 +421,22 @@ export async function mute(db: D1Database, id: number, scope: MuteScope, now = n
         `INSERT INTO rules (user_id, account_id, source, scope, value, label, item_id, created_at)
          SELECT user_id, account_id, source, ?, ?, ?, id, ? FROM items WHERE ${eligible}`,
       )
-      .bind(scope, value, label, now, id, OWNER_ID),
+      .bind(scope, value, label, now, id, userId),
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, reason, at) SELECT user_id, id, 'muted', ${ruleId}, ?, ? FROM items WHERE ${eligible}`)
-      .bind(OWNER_ID, id, `muted ${label}`, now, id, OWNER_ID),
+      .bind(userId, id, `muted ${label}`, now, id, userId),
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, reason, at) SELECT user_id, id, 'skipped', ${ruleId}, ?, ? FROM items WHERE ${others} AND ${activeRule}`)
-      .bind(OWNER_ID, id, `muted ${label}`, now, OWNER_ID, it.account_id, value, id, OWNER_ID, id),
+      .bind(userId, id, `muted ${label}`, now, userId, it.account_id, value, id, userId, id),
     db
       .prepare(`UPDATE items SET state = 'processed', outcome = 'skipped', defer_until = NULL, processed_at = ? WHERE ${others} AND ${activeRule}`)
-      .bind(now, OWNER_ID, it.account_id, value, id, OWNER_ID, id),
+      .bind(now, userId, it.account_id, value, id, userId, id),
     db
       .prepare(`UPDATE items SET state = 'processed', outcome = 'muted', defer_until = NULL, processed_at = ? WHERE ${eligible}`)
-      .bind(now, id, OWNER_ID),
+      .bind(now, id, userId),
   ]);
-  await requireChanged(db, id, res[4]?.meta.changes, "item is already processed");
-  const rule = await db.prepare("SELECT id FROM rules WHERE user_id = ? AND item_id = ? AND active = 1").bind(OWNER_ID, id).first<{ id: number }>();
+  await requireChanged(db, userId, id, res[4]?.meta.changes, "item is already processed");
+  const rule = await db.prepare("SELECT id FROM rules WHERE user_id = ? AND item_id = ? AND active = 1").bind(userId, id).first<{ id: number }>();
   return { ruleId: rule!.id, label, also: res[3]?.meta.changes ?? 0 };
 }
 
@@ -435,7 +444,7 @@ export async function mute(db: D1Database, id: number, scope: MuteScope, now = n
  * Undo: back to Open, with a `reopened` line. Undoing a mute also ends its rule (`unmuted`) and reopens the
  * items that rule skipped whose last word is still that skip.
  */
-export async function undo(db: D1Database, id: number, now = nowIso()): Promise<void> {
+export async function undo(db: D1Database, userId: string, id: number, now = nowIso()): Promise<void> {
   const eligible = "id = ? AND user_id = ? AND state <> 'open'";
   const activeRules = "SELECT id FROM rules WHERE user_id = ? AND item_id = ? AND active = 1";
   const skippedLast = `id IN (SELECT l.item_id FROM ledger l WHERE l.rule_id IN (${activeRules}) AND l.event = 'skipped'
@@ -443,11 +452,11 @@ export async function undo(db: D1Database, id: number, now = nowIso()): Promise<
   const res = await db.batch([
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, at) SELECT ?, ?, 'unmuted', id, ? FROM rules WHERE id IN (${activeRules})`)
-      .bind(OWNER_ID, id, now, OWNER_ID, id),
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'reopened', 'undo', ? FROM items WHERE ${eligible}`).bind(now, id, OWNER_ID),
+      .bind(userId, id, now, userId, id),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'reopened', 'undo', ? FROM items WHERE ${eligible}`).bind(now, id, userId),
     db
       .prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE user_id = ? AND state = 'processed' AND outcome = 'skipped' AND ${skippedLast}`)
-      .bind(OWNER_ID, OWNER_ID, id),
+      .bind(userId, userId, id),
     db
       .prepare(
         `INSERT INTO ledger (user_id, item_id, event, via, rule_id, at)
@@ -455,44 +464,48 @@ export async function undo(db: D1Database, id: number, now = nowIso()): Promise<
          WHERE l.rule_id IN (${activeRules}) AND l.event = 'skipped'
            AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id)`,
       )
-      .bind(OWNER_ID, now, OWNER_ID, id),
-    db.prepare(`UPDATE rules SET active = 0, ended_at = ? WHERE id IN (${activeRules})`).bind(now, OWNER_ID, id),
-    db.prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE ${eligible}`).bind(id, OWNER_ID),
+      .bind(userId, now, userId, id),
+    db.prepare(`UPDATE rules SET active = 0, ended_at = ? WHERE id IN (${activeRules})`).bind(now, userId, id),
+    db.prepare(`UPDATE items SET state = 'open', outcome = NULL, defer_until = NULL, processed_at = NULL WHERE ${eligible}`).bind(id, userId),
   ]);
-  await requireChanged(db, id, res[5]?.meta.changes, "item is already open");
+  await requireChanged(db, userId, id, res[5]?.meta.changes, "item is already open");
 }
 
-/** The cron's half of Defer: items whose date came are reopened with a `reopened` (`via: defer`) line. */
-export async function reopenDue(db: D1Database, now = nowIso()): Promise<number> {
-  const due = "user_id = ? AND state = 'deferred' AND defer_until <= ?";
+/**
+ * The cron's half of Defer, for every user at once: items whose date came are reopened with a `reopened`
+ * (`via: defer`) line, each line carrying its own item's user.
+ */
+export async function reopenDueAllUsers(db: D1Database, now = nowIso()): Promise<number> {
+  const due = "state = 'deferred' AND defer_until <= ?";
   const res = await db.batch([
-    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'reopened', 'defer', ? FROM items WHERE ${due}`).bind(now, OWNER_ID, now),
-    db.prepare(`UPDATE items SET state = 'open', defer_until = NULL WHERE ${due}`).bind(OWNER_ID, now),
+    db.prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT user_id, id, 'reopened', 'defer', ? FROM items WHERE ${due}`).bind(now, now),
+    db.prepare(`UPDATE items SET state = 'open', defer_until = NULL WHERE ${due}`).bind(now),
   ]);
   return res[1]?.meta.changes ?? 0;
 }
 
-export async function itemLedger(db: D1Database, id: number): Promise<Array<Record<string, unknown>>> {
+export async function itemLedger(db: D1Database, userId: string, id: number): Promise<Array<Record<string, unknown>>> {
   const r = await db
     .prepare("SELECT event, via, until, reason, rule_id, at FROM ledger WHERE item_id = ? AND user_id = ? ORDER BY id")
-    .bind(id, OWNER_ID)
+    .bind(id, userId)
     .all();
   return r.results;
 }
 
-export async function newOAuthState(db: D1Database, source: string, state: string): Promise<void> {
+/** A sign-in state for this user; only the same user can complete it. */
+export async function newOAuthState(db: D1Database, userId: string, source: string, state: string): Promise<void> {
   const now = nowIso();
   await db.batch([
     db.prepare("DELETE FROM oauth_states WHERE created_at < ?").bind(new Date(Date.now() - 15 * 60 * 1000).toISOString()),
-    db.prepare("INSERT INTO oauth_states (state, user_id, source, created_at) VALUES (?, ?, ?, ?)").bind(state, OWNER_ID, source, now),
+    db.prepare("INSERT INTO oauth_states (state, user_id, source, created_at) VALUES (?, ?, ?, ?)").bind(state, userId, source, now),
   ]);
 }
 
-/** True once for a state started within 10 minutes; it is consumed either way. */
-export async function takeOAuthState(db: D1Database, source: string, state: string): Promise<boolean> {
+/** True once for this user's state started within 10 minutes; it is consumed either way. Another user's state is left alone. */
+export async function takeOAuthState(db: D1Database, userId: string, source: string, state: string): Promise<boolean> {
   const row = await db
     .prepare("DELETE FROM oauth_states WHERE state = ? AND source = ? AND user_id = ? RETURNING created_at")
-    .bind(state, source, OWNER_ID)
+    .bind(state, source, userId)
     .first<{ created_at: string }>();
   return !!row && Date.now() - Date.parse(row.created_at) < 10 * 60 * 1000;
 }
