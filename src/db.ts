@@ -148,10 +148,17 @@ export const IMPORTED_HISTORY_REASON = "cleared imported Basecamp history";
 export const IMPORTED_HISTORY_VIA = "clear-history";
 
 /**
+ * A ledger line that records an outcome. An item's outcome is its last such line: an `upgraded` line only
+ * records that a later notification made the item a mention, and never changes its state.
+ */
+const OUTCOME_LINE = "event <> 'upgraded'";
+
+/**
  * Add a read's items in one transaction. An item already stored (same account and key) is not added again;
  * one cleared by the imported-history action is reconsidered against active mute rules, and one a later
- * notification calls a mention becomes a mention. An item a mute rule matches is stored straight into
- * Processed with a `skipped` ledger line.
+ * notification calls a mention becomes a mention, with an `upgraded` ledger line. An item a mute rule
+ * matches is stored straight into Processed with a `skipped` ledger line, and its `received` line (and any
+ * `upgraded` line a matching rule covers) names that rule, so the event stream leaves it out.
  */
 export async function insertItems(db: D1Database, userId: string, accountId: string, source: string, items: NewItem[], now = nowIso()): Promise<InsertResult> {
   const result: InsertResult = { added: 0, skipped: 0, upgraded: 0, reopened: 0 };
@@ -169,7 +176,7 @@ export async function insertItems(db: D1Database, userId: string, accountId: str
     const r = await db
       .prepare(
         `SELECT i.external_key, i.kind, EXISTS (
-           SELECT 1 FROM ledger l WHERE l.item_id = i.id AND l.id = (SELECT MAX(last.id) FROM ledger last WHERE last.item_id = i.id)
+           SELECT 1 FROM ledger l WHERE l.item_id = i.id AND l.id = (SELECT MAX(last.id) FROM ledger last WHERE last.item_id = i.id AND last.${OUTCOME_LINE})
              AND l.event = 'dismissed' AND l.via = ?
          ) AS cleared
          FROM items i WHERE i.account_id = ? AND i.external_key IN (${chunk.map(() => "?").join(",")})`,
@@ -214,6 +221,9 @@ export async function insertItems(db: D1Database, userId: string, accountId: str
       if (it.kind === "mention" && had.kind !== "mention") {
         stmts.push(
           db.prepare("UPDATE items SET kind = 'mention', kind_label = ? WHERE account_id = ? AND external_key = ?").bind(it.kindLabel, accountId, it.externalKey),
+          db
+            .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, at) VALUES (?, ${idOf}, 'upgraded', ${ruleId}, ?)`)
+            .bind(userId, accountId, it.externalKey, ...ruleBinds, now),
         );
         result.upgraded++;
       }
@@ -237,7 +247,9 @@ export async function insertItems(db: D1Database, userId: string, accountId: str
           it.authorEmail, it.authorRole, it.title, it.text, it.textIsExcerpt ? 1 : 0, it.url, it.containerId, it.containerName, it.threadKey, it.createdAt, now,
           ...ruleBinds, ...ruleBinds, ...ruleBinds, now,
         ),
-      db.prepare(`INSERT INTO ledger (user_id, item_id, event, at) VALUES (?, ${idOf}, 'received', ?)`).bind(userId, accountId, it.externalKey, now),
+      db
+        .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, at) VALUES (?, ${idOf}, 'received', ${ruleId}, ?)`)
+        .bind(userId, accountId, it.externalKey, ...ruleBinds, now),
       db
         .prepare(
           `INSERT INTO ledger (user_id, item_id, event, reason, rule_id, at)
@@ -448,7 +460,7 @@ export async function undo(db: D1Database, userId: string, id: number, now = now
   const eligible = "id = ? AND user_id = ? AND state <> 'open'";
   const activeRules = "SELECT id FROM rules WHERE user_id = ? AND item_id = ? AND active = 1";
   const skippedLast = `id IN (SELECT l.item_id FROM ledger l WHERE l.rule_id IN (${activeRules}) AND l.event = 'skipped'
-    AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id))`;
+    AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id AND m.${OUTCOME_LINE}))`;
   const res = await db.batch([
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, rule_id, at) SELECT ?, ?, 'unmuted', id, ? FROM rules WHERE id IN (${activeRules})`)
@@ -462,7 +474,7 @@ export async function undo(db: D1Database, userId: string, id: number, now = now
         `INSERT INTO ledger (user_id, item_id, event, via, rule_id, at)
          SELECT ?, l.item_id, 'reopened', 'unmute', l.rule_id, ? FROM ledger l
          WHERE l.rule_id IN (${activeRules}) AND l.event = 'skipped'
-           AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id)`,
+           AND l.id = (SELECT MAX(m.id) FROM ledger m WHERE m.item_id = l.item_id AND m.${OUTCOME_LINE})`,
       )
       .bind(userId, now, userId, id),
     db.prepare(`UPDATE rules SET active = 0, ended_at = ? WHERE id IN (${activeRules})`).bind(now, userId, id),

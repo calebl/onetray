@@ -1,7 +1,7 @@
 // onetray's screen: one list, oldest first, with Open / Deferred / Processed and a source filter.
 // Every value from a source is put on the page as text (textContent), never as HTML.
 
-import { basecampConnectState, canClearImportedHistory, liveBasecamp } from "./accounts-view.js";
+import { basecampConnectState, canClearImportedHistory, cliTokenLine, consumerLine, liveBasecamp } from "./accounts-view.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const SOURCE_MARK = { basecamp: "BC", github: "GH", gmail: "M", slack: "SL" };
@@ -384,10 +384,35 @@ function agentSeats(s) {
   );
 }
 
+/** Terminals signed in with the onetray command-line tool: each reads only this user's new items, until revoked. */
+function cliSignIns(cli) {
+  const tokens = cli.tokens || [];
+  const consumers = cli.consumers || [];
+  const cards = tokens.map((t) => el("div", { class: "card" },
+    el("h3", {}, t.label),
+    el("div", { class: "meta" }, cliTokenLine(t, (iso) => formatDate(iso))),
+    el("div", { class: "actions" }, el("button", { class: "danger", onclick: async () => {
+      if (!confirm(`Revoke "${t.label}"? That terminal is refused from its next request and must sign in again.`)) return;
+      try {
+        await api(`cli/tokens/${encodeURIComponent(t.id)}/revoke`, {});
+      } catch (e) {
+        banner(e.message);
+      }
+      if (state.view === "accounts") loadAccounts();
+    } }, "Revoke")),
+  ));
+  return [
+    el("p", { class: "meta" }, "A terminal signs in with the onetray command-line tool: it shows a code to approve at ",
+      el("a", { href: "/device" }, "/device"), ". Each sign-in reads only your tray's new items, read only."),
+    ...(cards.length ? cards : [el("p", { class: "meta" }, "No command-line sign-ins.")]),
+    ...(consumers.length ? [el("ul", { class: "meta" }, consumers.map((c) => el("li", {}, consumerLine(c, (iso) => formatDate(iso)))))] : []),
+  ];
+}
+
 async function loadAccounts(generation = ++state.loadGeneration) {
   const box = $("#accounts");
   try {
-    const [{ accounts }, doctor, settings] = await Promise.all([api("accounts"), api("doctor"), api("settings")]);
+    const [{ accounts }, doctor, settings, cli] = await Promise.all([api("accounts"), api("doctor"), api("settings"), api("cli")]);
     if (generation !== state.loadGeneration || state.view !== "accounts") return;
     settingsCache = settings;
     const cards = accounts.map((a) => {
@@ -441,6 +466,8 @@ async function loadAccounts(generation = ++state.loadGeneration) {
       await basecampSetup(accounts),
       el("h2", {}, "Agent seats"),
       agentSeats(settingsCache),
+      el("h2", {}, "Command-line sign-ins"),
+      ...cliSignIns(cli),
       el("h2", {}, "Status"),
       el("ul", { class: "checks" }, checks.map(([ok, text]) => el("li", { class: ok ? "yes" : "" }, text))),
       el("p", { class: "meta" }, `Items: ${doctor.counts.open} open, ${doctor.counts.deferred} deferred, ${doctor.counts.processed} processed.`),

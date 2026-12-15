@@ -16,6 +16,10 @@ export interface Env {
   USER_AGENT: string;
   /** Secret: base64 of 32 random bytes; the AES-GCM key every stored token and OAuth app secret is sealed with. */
   TOKEN_KEY?: string;
+  /** Every /cli request, per client address (wrangler.jsonc `ratelimits`). */
+  CLI_LIMIT: RateLimit;
+  /** Starting a command-line sign-in (POST /cli/v1/device), per client address. */
+  CLI_DEVICE_LIMIT: RateLimit;
   /** Local development only (.dev.vars): "1" lets localhost requests in as OWNER_EMAIL without Access. */
   DEV_ALLOW_LOCAL?: string;
 }

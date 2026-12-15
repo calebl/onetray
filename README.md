@@ -11,8 +11,11 @@ Phase 1 reads **Basecamp**: only the owner's notifications currently listed as u
 `/my/readings.json`, with one item per unread comment or chat line they point at. GitHub,
 Gmail and Slack follow the same contract.
 
+A terminal can sign in with a device login approved on onetray.app and follow its user's new
+items as an event stream; the command-line tool lives in its own repository.
+
 - [docs/onetray.md](docs/onetray.md): the contract (items, ledger, identity check, the Basecamp
-  source, storage, hosting).
+  source, command-line sign-ins and the event stream, storage, hosting).
 - [docs/deploy.md](docs/deploy.md): Cloudflare resources, secrets, the Basecamp OAuth app, local
   development.
 

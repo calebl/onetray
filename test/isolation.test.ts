@@ -33,7 +33,10 @@ const B_IDENTITY = { id: 8888888, first_name: "Bea", last_name: "Second", email_
 const B: Person = { userId: B_ID, email: "b@example.com", identity: B_IDENTITY, account: `${B_ID}~basecamp-${B_IDENTITY.id}` };
 
 /** Every table that holds a user's rows, children first (D1 enforces the foreign keys). */
-const OWNED_TABLES = ["links", "mail_ids", "people", "ledger", "rules", "items", "identities", "groups", "oauth_states", "settings", "accounts"];
+const OWNED_TABLES = [
+  "links", "mail_ids", "people", "ledger", "rules", "items", "identities", "groups", "oauth_states", "settings", "accounts",
+  "api_tokens", "device_codes", "consumers",
+];
 
 let bc: FakeBasecamp;
 let keys: CryptoKeyPair;
