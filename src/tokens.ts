@@ -72,8 +72,8 @@ function newTokenId(): string {
 }
 
 /** Forget every token hash past its expiry: an expired refresh token can no longer be replayed, only refused. */
-async function purgeExpired(db: D1Database, now: number): Promise<void> {
-  await db.prepare("DELETE FROM api_token_hashes WHERE expires_at <= ?").bind(nowIso(now)).run();
+function purgeExpired(db: D1Database, now: number): D1PreparedStatement {
+  return db.prepare("DELETE FROM api_token_hashes WHERE expires_at <= ?").bind(nowIso(now));
 }
 
 export interface DeviceStart {
@@ -86,7 +86,7 @@ export interface DeviceStart {
 /** Start a device login: a device code only the terminal holds, and a short user code to approve on /device. */
 export async function startDevice(db: D1Database, label: string, requestedFrom: string | null, now = Date.now()): Promise<DeviceStart> {
   await db.prepare("DELETE FROM device_codes WHERE expires_at <= ?").bind(nowIso(now)).run();
-  await purgeExpired(db, now);
+  await purgeExpired(db, now).run();
   const deviceCode = randomToken(32);
   const deviceHash = await sha256Hex(deviceCode);
   for (let attempt = 0; ; attempt++) {
@@ -263,7 +263,7 @@ export async function refreshSignIn(db: D1Database, refreshToken: string, now = 
       .prepare("UPDATE api_token_hashes SET used_at = ?, replaced_by = ? WHERE hash = ? AND kind = 'refresh' AND used_at IS NULL AND expires_at > ?")
       .bind(at, pair.refreshHash, hash, at),
     ...storePair(db, row.token_id, pair, now, won, [hash, pair.refreshHash]),
-    db.prepare("DELETE FROM api_token_hashes WHERE token_id = ? AND kind = 'access' AND expires_at <= ?").bind(row.token_id, at),
+    purgeExpired(db, now),
   ]);
   if (res[0]?.meta.changes !== 1) {
     // Another request consumed it first: two uses of one refresh token, which is a replay.

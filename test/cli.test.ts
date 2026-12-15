@@ -367,8 +367,11 @@ describe("refresh", () => {
     expect(refresh2).not.toBe(a.refresh);
     expect((await terminal("/cli/v1/whoami", { token: access2 })).status).toBe(200);
 
+    await env.DB.prepare("UPDATE api_token_hashes SET expires_at = '2000-01-01T00:00:00.000Z' WHERE kind = 'refresh' AND used_at IS NOT NULL").run();
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM api_token_hashes WHERE expires_at <= '2000-01-01T00:00:00.000Z'").first<{ n: number }>())!.n).toBe(1);
     const second = await refresh(refresh2);
     expect(second.status).toBe(200);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM api_token_hashes WHERE expires_at <= '2000-01-01T00:00:00.000Z'").first<{ n: number }>())!.n).toBe(0);
     expect((await terminal("/cli/v1/whoami", { token: String(second.body.access_token) })).status).toBe(200);
 
     // Still one sign-in on Accounts, its unused expiry renewed.
