@@ -265,7 +265,10 @@ export async function refreshSignIn(db: D1Database, refreshToken: string, now = 
     ...storePair(db, row.token_id, pair, now, won, [hash, pair.refreshHash]),
     purgeExpired(db, now),
   ]);
-  if (res[0]?.meta.changes !== 1) {
+  // Never return a pair unless both of its hashes actually landed. A concurrent delete normally makes the
+  // consume report zero changes; checking the guarded inserts too also covers a row disappearing while the
+  // update is being evaluated (and prevents handing the terminal tokens that D1 cannot subsequently accept).
+  if (res[0]?.meta.changes !== 1 || res[1]?.meta.changes !== 1 || res[2]?.meta.changes !== 1) {
     const replay = await db
       .prepare(
         `SELECT 1 FROM api_token_hashes h JOIN api_tokens t ON t.id = h.token_id

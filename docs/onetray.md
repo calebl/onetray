@@ -265,10 +265,10 @@ holds two kinds of token, each a prefix plus 32 random bytes (base64url):
 
 D1 keeps only SHA-256 hashes of tokens and of device codes, so a D1 export holds nothing that
 signs in. A consumed refresh token's hash is kept until it would have expired, to recognise a
-replay; expired hashes are deleted when a later sign-in starts. A sign-in's only scope is `read`:
-the stream, acknowledgements, `whoami` and logout. It never reaches settings, accounts, users,
-other sign-ins or the website's `/api`, which stay behind Access. Use is recorded
-(`last_used_at`) at most once a minute.
+replay; expired hashes are deleted during later device-login starts and refresh exchanges. A
+sign-in's only scope is `read`: the stream, acknowledgements, `whoami` and logout. It never reaches
+settings, accounts, users, other sign-ins or the website's `/api`, which stay behind Access. Use
+is recorded (`last_used_at`) at most once a minute.
 
 **Revocation** ends the whole sign-in, refresh tokens included, from its next request: Accounts
 lists "Command-line sign-ins" (label, when made, last used, when it ends if unused) with Revoke,
@@ -307,9 +307,10 @@ acknowledging a new name beyond that is refused. `GET /cli/v1/whoami` returns th
 of a consumer can resume where it left off. Accounts shows each consumer's cursor, how many
 events wait past it, and when it was last seen.
 
-**Rate limits.** `/cli/*` sits outside Access, so every request is limited by client address
+**Request limits.** `/cli/*` sits outside Access, so every request is limited by client address
 before any D1 work (120 a minute), and starting a device login has its own tighter limit (10 a
-minute). Over a limit: 429 with `Retry-After: 60`.
+minute). Endpoints with JSON bodies require `Content-Type: application/json` and limit those
+bodies to 1024 bytes. Over a rate limit: 429 with `Retry-After: 60`; over the body limit: 413.
 
 ## Storage
 
