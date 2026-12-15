@@ -30,6 +30,7 @@ async function boot(path: string) {
     const body = url.startsWith("/api/settings") ? { basecamp: { configured: false } }
       : url.startsWith("/api/doctor") ? { config: {} }
       : url.startsWith("/api/accounts") ? { accounts: [] }
+      : url.startsWith("/api/cli") ? { tokens: [], consumers: [] }
       : { items: [], offset: 0, has_more: false, counts: { open: 0, deferred: 0, processed: 0 } };
     return { ok: true, status: 200, json: async () => body };
   };

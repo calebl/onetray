@@ -19,6 +19,7 @@ import {
 } from "../src/db";
 import type { NewItem } from "../src/items";
 import { bootstrapOwner, isUserId, newUserId, userByEmail, userEmail, userOfAccount } from "../src/users";
+import { nowIso } from "../src/util";
 import { resetDb } from "./reset";
 
 const U = "owner";
@@ -198,15 +199,74 @@ describe("insertItems", () => {
     expect((await itemLedger(env.DB, U, await idOf("comment:22"))).map((line) => [line.event, line.via])).toEqual([
       ["received", null],
       ["dismissed", null],
+      ["upgraded", null],
     ]);
   });
 
-  it("upgrades a stored comment to a mention, once", async () => {
+  it("upgrades a stored comment to a mention, once, with an `upgraded` ledger line", async () => {
     await insertItems(env.DB, U, ACCT, "basecamp", [item("comment:21")]);
     const r = await insertItems(env.DB, U, ACCT, "basecamp", [item("comment:21", { kind: "mention", kindLabel: "mentioned you" })]);
     expect(r.upgraded).toBe(1);
-    const row = await env.DB.prepare("SELECT kind, kind_label FROM items").first();
-    expect(row).toEqual({ kind: "mention", kind_label: "mentioned you" });
+    const row = await env.DB.prepare("SELECT kind, kind_label, state FROM items").first();
+    expect(row).toEqual({ kind: "mention", kind_label: "mentioned you", state: "open" });
+    expect(await insertItems(env.DB, U, ACCT, "basecamp", [item("comment:21", { kind: "mention", kindLabel: "mentioned you" })])).toMatchObject({ upgraded: 0 });
+    expect((await itemLedger(env.DB, U, await idOf("comment:21"))).map((line) => [line.event, line.rule_id])).toEqual([
+      ["received", null],
+      ["upgraded", null],
+    ]);
+  });
+
+  it("names the mute rule on a skipped arrival's `received` line and on an upgrade the rule covers", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("first")]);
+    const { ruleId } = await mute(env.DB, U, await idOf("first"), "thread");
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("later")]);
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("later", { kind: "mention", kindLabel: "mentioned you" })]);
+    expect((await itemLedger(env.DB, U, await idOf("later"))).map((line) => [line.event, line.rule_id])).toEqual([
+      ["received", ruleId],
+      ["skipped", ruleId],
+      ["upgraded", ruleId],
+    ]);
+  });
+
+  it("an `upgraded` line is not an outcome: a cleared item still returns, and undoing a mute still reopens what it skipped", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("cleared")]);
+    expect(await clearImportedHistoryItems(env.DB, U, ACCT)).toBe(1);
+    // The mention upgrade lands while the item is still cleared; the next sync still brings it back.
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("other", { threadKey: "basecamp:1:5:99" })]);
+    await env.DB.prepare("INSERT INTO ledger (user_id, item_id, event, at) VALUES (?, ?, 'upgraded', ?)").bind(U, await idOf("cleared"), nowIso()).run();
+    expect(await insertItems(env.DB, U, ACCT, "basecamp", [item("cleared")])).toMatchObject({ reopened: 1 });
+
+    const origin = await idOf("other");
+    await mute(env.DB, U, origin, "thread");
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("skipped", { threadKey: "basecamp:1:5:99" })]);
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("skipped", { threadKey: "basecamp:1:5:99", kind: "mention", kindLabel: "mentioned you" })]);
+    await undo(env.DB, U, origin);
+    expect(await env.DB.prepare("SELECT state FROM items WHERE external_key = 'skipped'").first()).toEqual({ state: "open" });
+  });
+});
+
+describe("migration 0006", () => {
+  it("names the rule on `received` lines of arrivals a mute skipped before it, and on nothing else", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("origin")]);
+    const { ruleId } = await mute(env.DB, U, await idOf("origin"), "thread");
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("skipped-on-arrival"), item("elsewhere", { threadKey: "basecamp:1:5:99" })]);
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("open-then-muted", { threadKey: "basecamp:1:5:77" })]);
+    await mute(env.DB, U, await idOf("open-then-muted"), "thread");
+    // As written before 0006: no `received` line named a rule.
+    await env.DB.prepare("UPDATE ledger SET rule_id = NULL WHERE event = 'received'").run();
+
+    const migration = env.TEST_MIGRATIONS.find((m) => m.name.startsWith("0006"))!;
+    const backfill = migration.queries.find((q) => q.includes("UPDATE ledger"));
+    expect(backfill).toBeTruthy();
+    await env.DB.prepare(backfill!).run();
+
+    const received = await env.DB.prepare("SELECT i.external_key, l.rule_id FROM ledger l JOIN items i ON i.id = l.item_id WHERE l.event = 'received' ORDER BY l.id").all();
+    expect(received.results).toEqual([
+      { external_key: "origin", rule_id: null },
+      { external_key: "skipped-on-arrival", rule_id: ruleId },
+      { external_key: "elsewhere", rule_id: null },
+      { external_key: "open-then-muted", rule_id: null },
+    ]);
   });
 });
 

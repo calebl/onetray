@@ -3,7 +3,7 @@
  * nothing were connected; the connected account's own card carries Sign in again and Disconnect.
  */
 import { describe, expect, it } from "vitest";
-import { basecampConnectState, canClearImportedHistory, liveBasecamp } from "../public/accounts-view.js";
+import { basecampConnectState, canClearImportedHistory, cliTokenLine, consumerLine, liveBasecamp } from "../public/accounts-view.js";
 
 const configured = { basecamp: { configured: true } };
 const account = (status: string, source = "basecamp") => ({ id: `owner~${source}-1`, source, status, label: "Honcho Design" });
@@ -35,5 +35,20 @@ describe("the Basecamp connect action", () => {
     expect(canClearImportedHistory({ ...polling, poller: { connected: false, halted: null } })).toBe(false);
     expect(canClearImportedHistory({ ...polling, status: "disconnected" })).toBe(false);
     expect(canClearImportedHistory({ ...polling, source: "github" })).toBe(false);
+  });
+});
+
+describe("command-line sign-ins", () => {
+  const when = (iso: string) => `<${iso}>`;
+
+  it("describes a sign-in: when it was made, when it was last used, and that it reads only", () => {
+    const token = { id: "tok_1", label: "laptop", scopes: "read", created_at: "c", last_used_at: "u", refresh_expires_at: "e" };
+    expect(cliTokenLine(token, when)).toBe("Signed in <c> · last used <u> · ends if unused until <e> · read only");
+    expect(cliTokenLine({ ...token, last_used_at: null, refresh_expires_at: null }, when)).toBe("Signed in <c> · never used · read only");
+  });
+
+  it("describes a consumer's progress through the stream", () => {
+    expect(consumerLine({ name: "main", acked_through: 42, waiting: 1, last_seen_at: "s" }, when)).toBe("main: acknowledged through #42 · 1 event waiting · last seen <s>");
+    expect(consumerLine({ name: "main", acked_through: 42, waiting: 0, last_seen_at: "s" }, when)).toBe("main: acknowledged through #42 · 0 events waiting · last seen <s>");
   });
 });

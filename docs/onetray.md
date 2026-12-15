@@ -86,11 +86,14 @@ expanding it shows the text, with notification excerpts visibly marked, where it
 ## Verbs and the ledger
 
 The ledger is append-only: every event is a new line, nothing is edited or deleted, and an
-item's outcome is its last line. Every line carries `user_id`, `item_id` and `at` (UTC).
+item's outcome is its last outcome line (every line except `upgraded`). Every line carries
+`user_id`, `item_id` and `at` (UTC). The ledger is also the command-line event stream (see
+"Command-line sign-ins").
 
 | Verb | What it does | Ledger |
 | --- | --- | --- |
-| (arrival) | the item is stored | `received` |
+| (arrival) | the item is stored | `received`; for an arrival a mute rule skips, it carries that `rule_id` |
+| (upgrade) | a later notification calls a stored comment a mention, and the item becomes a mention; its state does not change | `upgraded`, with the `rule_id` of an active mute rule that matches the item, if any |
 | Open | opens `url` in a new tab; on return the row emphasizes Done | none (Open alone settles nothing) |
 | Done | the owner handled it from the tray preview or at its source after Open | `done`, `via: tray` or `via: source` respectively (later `via: reply`) |
 | Defer | hides it until a date; it reopens then | `deferred`, `until`; then `reopened`, `via: defer` |
@@ -102,8 +105,9 @@ Rules are made from an item only; there is no free-text rule editor. Keyboard: `
 Enter expands, `o` opens, `d` done, `s` defer to tomorrow 9:00, `x` drop, `m` mute the thread,
 `u` undo, and `1`/`2`/`3` switch views.
 
-Reserved for later: `delegated` (hand an item to firstmate, pulled by a local poller with its
-own token, never pushed into the home machine) and `grouped` / `ungrouped` (grouping).
+Reserved for later: `grouped` / `ungrouped` (grouping). There is no delegate verb: a local
+program follows a user's new items with its own token, pulled and never pushed into the home
+machine (see "Command-line sign-ins").
 
 ## Reliability
 
@@ -159,7 +163,8 @@ has a cursor: when it last became unread (`unread_at`), else when it changed.
   and lines are read past and never listed.
 - **Mentions.** A comment or line that @mentions the owner, or one a mention notification names,
   is a `mention`. A mention notification for a comment already listed lists it again under the
-  same key, which upgrades the stored item to a mention instead of adding a second one.
+  same key, which upgrades the stored item to a mention instead of adding a second one, and
+  writes an `upgraded` ledger line so the event stream carries the change.
 - **Thread pages.** Comments are read oldest first for up to 20 pages; chat lines are read
   newest first for up to four pages, stopping at the saved cursor on later reads. If a capped
   comment read does not reach the notification's anchor, its historical prefix is not listed; the notification and
@@ -212,9 +217,104 @@ registration again. A delivery to the hook path only wakes the account's poller 
 per 5 seconds); the payload is never read. Any other path answers 404. A missed or stale webhook
 costs latency, never an item, because polling remains the source of truth.
 
+## Command-line sign-ins
+
+A terminal (the onetray command-line tool, in its own repository) signs in as one onetray user
+and follows that user's new items. Every connection is opened by the terminal; onetray never
+calls in, and the home machine needs no open port. Pulling by cursor is the transport; a wake
+hint is a later addition and will only ever say "read now".
+
+**Device login** (the shape of RFC 8628's device authorization grant):
+
+1. The terminal calls `POST /cli/v1/device` with `{"label": "<hostname and purpose>"}`. It gets a
+   `device_code` (32 random bytes; only the terminal holds it), a `user_code` such as `KQJM-TZPB`
+   (8 consonants), `verification_uri` (`https://onetray.app/device`), `expires_in` (600 seconds)
+   and `interval` (5 seconds).
+2. The user opens `/device` (behind Access, like the app), types the code, and sees the terminal's
+   label, its address, when it started, and that it signs in as them, read only. Approve or Deny.
+   Only the signed-in user approves, always for themselves; a decision must come from that page's
+   own origin.
+3. The terminal polls `POST /cli/v1/device/token` with `{"device_code": "..."}`. Until a decision
+   it gets 400 `authorization_pending` (or `slow_down` when it polls faster than the interval).
+   Once approved it gets its first tokens once, in the OAuth token response shape:
+   `{"access_token": "ot_…", "token_type": "Bearer", "expires_in": 3600, "refresh_token":
+   "otr_…", "refresh_token_expires_in": 2592000, "scope": "read", "token_id", "user": {"id",
+   "email"}}`. The sign-in is made and the device code consumed in the same transaction. A denied
+   login answers `access_denied`, an expired one `expired_token`, and an unknown or already
+   collected one `invalid_grant`.
+
+**The tokens.** A sign-in belongs to the user who approved it and reads only that user's rows. It
+holds two kinds of token, each a prefix plus 32 random bytes (base64url):
+
+- An **access token** (`ot_…`) lasts one hour. Every `/cli/v1/*` request other than the device
+  login and the refresh exchange sends it as `Authorization: Bearer <access token>`. An expired,
+  unknown or revoked one, a refresh token, or one whose user row is gone answers 401
+  `{"error": "invalid_token", "error_description"}` with a matching `WWW-Authenticate` header;
+  the description says whether to refresh or sign in again.
+- A **refresh token** (`otr_…`) lasts 30 days unused. `POST /cli/v1/token` with
+  `{"grant_type": "refresh_token", "refresh_token": "otr_…"}` answers the same token response
+  with a new access token and a new refresh token (30 days again), and consumes the old refresh
+  token in the same transaction. An access token already issued keeps working until its hour ends.
+  An unknown, expired or revoked refresh token answers 400 `invalid_grant`; any other grant type
+  answers `unsupported_grant_type`.
+- **Replay.** A consumed refresh token presented again (by a second process, or by someone who
+  copied it) revokes the whole sign-in and answers `invalid_grant`: every access and refresh token
+  of that sign-in is refused from then on, and the terminal must sign in again. Two refreshes
+  racing with one refresh token issue at most one new pair, and also revoke the sign-in. A terminal
+  should therefore refresh from one process at a time per sign-in.
+
+D1 keeps only SHA-256 hashes of tokens and of device codes, so a D1 export holds nothing that
+signs in. A consumed refresh token's hash is kept until it would have expired, to recognise a
+replay; expired hashes are deleted during later device-login starts and refresh exchanges. A
+sign-in's only scope is `read`: the stream, acknowledgements, `whoami` and logout. It never reaches
+settings, accounts, users, other sign-ins or the website's `/api`, which stay behind Access. Use
+is recorded (`last_used_at`) at most once a minute.
+
+**Revocation** ends the whole sign-in, refresh tokens included, from its next request: Accounts
+lists "Command-line sign-ins" (label, when made, last used, when it ends if unused) with Revoke,
+and `POST /cli/v1/logout` revokes the calling sign-in. A sign-in unused for 30 days ends on its
+own and leaves the list. Removing a user removes their sign-ins with their rows.
+
+**The stream.** `GET /cli/v1/events?after=<cursor>&limit=<1-200, default 50>` returns the user's
+events after the cursor, oldest first: `{"events": [{"seq", "event", "via", "at", "item"}],
+"head", "next", "has_more", "kept_after"}`.
+
+- An event is a ledger line that brings an item to the user's attention: `received`, `upgraded`,
+  or `reopened` with `via: source`. A line a mute rule covers names that rule and is never
+  streamed, and the user's own verbs are never streamed. Which lines are events is fixed when each
+  line is written, so a replayed range selects the same ledger events. `item` is the item as it is
+  now, including its stored text and `text_is_excerpt` provenance.
+- The cursor is the ledger id (`seq`). D1 commits one write at a time, so ids appear in order: a
+  reader that sees line N has seen every line before it. Each read stops at the user's newest
+  ledger line at that moment (`head`). `next` is where the following read starts: the last
+  event's `seq` when `has_more`, otherwise `head`, so an idle read skips lines it does not stream.
+- `after` is required: `0` reads everything the stream keeps, and `head` (from `whoami`) starts
+  from now, delivering no history. A cursor past the user's `head` answers 400.
+- Nothing is lost and nothing doubled when the terminal saves its cursor only after its sink
+  accepts an event: a crash before the save replays from the saved cursor, and the sink
+  deduplicates by a request id made from the event's `seq`.
+- **A gap is never silent.** If the stream is ever trimmed, `kept_after` is the ledger id it is
+  trimmed through, and a cursor before it answers 410 with `kept_after` and `head`; the terminal
+  resumes after `kept_after` only when told to, accepting the gap. Nothing trims in this version,
+  so `kept_after` is 0 (the per-user `settings` key `stream.trimmed_through`, absent).
+
+**Acknowledgements.** `POST /cli/v1/ack {"consumer": "<name>", "through": <seq>}` records how far
+one named consumer (a terminal, a home) delivered. Names are 1 to 64 characters, starting with a
+letter or digit and then using letters, digits, dots, dashes or underscores. The cursor only moves
+forward, and `through` may not pass the user's `head`. A user keeps at most 20 consumers;
+acknowledging a new name beyond that is refused. `GET /cli/v1/whoami` returns the user, the sign-in
+(id, label, scopes, `created_at`, and the access token's `expires_at`), `head` and each consumer's `acked_through`, so a fresh install
+of a consumer can resume where it left off. Accounts shows each consumer's cursor, how many
+events wait past it, and when it was last seen.
+
+**Request limits.** `/cli/*` sits outside Access, so every request is limited by client address
+before any D1 work (120 a minute), and starting a device login has its own tighter limit (10 a
+minute). Endpoints with JSON bodies require `Content-Type: application/json` and limit those
+bodies to 1024 bytes. Over a rate limit: 429 with `Retry-After: 60`; over the body limit: 413.
+
 ## Storage
 
-D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
+D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
 
 - `users`: one immutable id and Access email per admitted user; ids never contain `~` because it
   separates the user from the rest of an account id, and the owner row is bootstrapped as `owner`.
@@ -238,6 +338,16 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
   unscoped id; that prerequisite holds for the one deployment;
   `0005_item_text_provenance.sql` records whether stored item text is an excerpt and marks existing
   `reading:*` notification rows as excerpts.
+- `0006_cli_sign_ins.sql` adds command-line sign-ins: `api_tokens` (one row per sign-in: id, user,
+  approver, label, scopes, created, last used, when its refresh token expires unused, revoked),
+  `api_token_hashes` (the hash of every access and refresh token, its kind and expiry, and for a
+  refresh token when it was consumed and by which), `device_codes` (the device code's hash,
+  the user code, label, address, status, approver and expiry; deleted when collected, when a
+  denial or expiry is polled, or when a later sign-in start cleans expired rows) and `consumers`
+  (each consumer's `acked_through` and last seen), plus a
+  `ledger (user_id, id)` index for the stream. It also names the mute rule on the `received` line
+  of each earlier arrival that rule skipped (the `skipped` line written right after it in the same
+  transaction), so the stream leaves those arrivals out.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant, the seats (each Basecamp account with that user's person id there), the notification cursors
@@ -248,7 +358,8 @@ before refreshing or reading again.
 ## Hosting
 
 One Worker at `onetray.app`: static assets for the screen; `/api/*` (the tray), `/oauth/*`
-(sign-in) and `/hooks/*` (wake-ups) run the Worker first. D1 holds the rows; the `AccountPoller`
+(sign-in), `/device` (approving a command-line sign-in), `/hooks/*` (wake-ups) and `/cli/*`
+(command-line sign-ins and the stream) run the Worker first. D1 holds the rows; the `AccountPoller`
 Durable Object (SQLite-backed) is each account's poller; a cron every 5 minutes re-arms lost
 alarms and reopens deferred items whose date came. If a disconnect is interrupted after the poller
 forgets its grant but before D1 records it, the Accounts page or next cron sweep settles the account
@@ -259,6 +370,8 @@ against the team's keys, issuer, audience, expiry) and requires its email to bel
 `users`; the owner's row is created from `OWNER_EMAIL` the first time it signs in, and no email is
 ever rewritten. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
 `/hooks/*` must bypass Access (Basecamp cannot sign in) and is checked by its random path
-segment. Writes to `/api/*` must be JSON and same-origin.
+segment. `/cli/*` must bypass Access too (an unattended terminal cannot complete an Access login)
+and is checked by bearer token and rate limited per client address; `/device` stays behind
+Access. Writes to `/api/*` must be JSON and same-origin.
 
 Deployment and the owner's one-time steps: [deploy.md](deploy.md).

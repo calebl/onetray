@@ -1,15 +1,17 @@
 /**
- * The onetray Worker: the tray API, Basecamp sign-in, webhook wake-ups and the cron sweep.
- * The screen is static assets; only /api/*, /oauth/* and /hooks/* run here.
- * /api/* and /oauth/* answer only a user (a verified Cloudflare Access identity whose email has a `users` row),
- * and every read and write they make is that user's own.
+ * The onetray Worker: the tray API, Basecamp sign-in, webhook wake-ups, command-line sign-ins and the cron sweep.
+ * The screen is static assets; only /api/*, /oauth/*, /device, /hooks/* and /cli/* run here.
+ * /api/*, /oauth/* and /device answer only a user (a verified Cloudflare Access identity whose email has a
+ * `users` row), and every read and write they make is that user's own.
  * /hooks/* sits outside Access and is checked here by its random path segment, and only ever wakes a poller.
+ * /cli/* sits outside Access and is checked here by bearer token (src/cli.ts); a token reads only its user's stream.
  */
 import { MAX_SEATS, pollerStub } from "./account";
 import { viewer, type Viewer } from "./access";
 import { BasecampApi, BasecampError } from "./basecamp/api";
 import { authorizeUrl, exchangeCode, redirectUri } from "./basecamp/oauth";
 import type { Seat } from "./basecamp/reader";
+import { cli, device } from "./cli";
 import {
   accountId,
   counts,
@@ -37,6 +39,8 @@ import {
 } from "./db";
 import type { Env } from "./env";
 import { agentEmails, basecampApp, publicSettings, saveAgentEmails, saveBasecampApp, SettingsError } from "./settings";
+import { listConsumers } from "./stream";
+import { listTokens, revokeToken } from "./tokens";
 import { json, randomToken, sameSecret } from "./util";
 
 export { AccountPoller } from "./account";
@@ -276,6 +280,16 @@ async function api(request: Request, env: Env, parts: string[], who: Viewer): Pr
     return json({ ok: true, agent_emails: await saveAgentEmails(env, userId, who.email, String(b.emails ?? "")) });
   }
 
+  // Command-line sign-ins (Accounts): each live token, each consumer's progress, and Revoke.
+  if (parts.length === 1 && head === "cli" && method === "GET") {
+    const [tokens, consumers] = await Promise.all([listTokens(env.DB, userId), listConsumers(env.DB, userId)]);
+    return json({ tokens, consumers });
+  }
+  if (parts.length === 4 && head === "cli" && idPart === "tokens" && parts[3] === "revoke" && method === "POST") {
+    if (!(await revokeToken(env.DB, userId, verb!))) return json({ error: "no such sign-in" }, 404);
+    return json({ ok: true });
+  }
+
   if (parts.length === 1 && head === "doctor" && method === "GET") {
     const accounts = await listAccounts(env.DB, userId);
     const settings = await publicSettings(env, userId);
@@ -301,10 +315,12 @@ export default {
     const parts = url.pathname.split("/").filter(Boolean);
     try {
       if (parts[0] === "hooks") return await hooks(request, env, parts.slice(1));
-      if (parts[0] === "api" || parts[0] === "oauth") {
+      if (parts[0] === "cli") return await cli(request, env, parts.slice(1));
+      if (parts[0] === "api" || parts[0] === "oauth" || (parts[0] === "device" && parts.length === 1)) {
         const who = await viewer(request, env);
         if (!who) return parts[0] === "api" ? json({ error: "forbidden" }, 403) : new Response("forbidden", { status: 403 });
         if (parts[0] === "api") return await api(request, env, parts.slice(1), who);
+        if (parts[0] === "device") return await device(request, env, who);
         if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "start" && request.method === "GET") return await startBasecamp(env, who);
         if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "callback" && request.method === "GET") return await basecampCallback(request, env, who);
         return new Response("not found", { status: 404 });

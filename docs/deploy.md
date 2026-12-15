@@ -11,6 +11,8 @@ onetray runs as one Cloudflare Worker named `onetray` on the `onetray.app` custo
 | Durable Object | `AccountPoller` (SQLite-backed), one per connected sign-in |
 | Access application | `onetray` on `onetray.app`: allow only the owner's email; session 168 hours |
 | Access application | `onetray webhooks (bypass)` on `onetray.app/hooks`: Bypass for everyone (webhook senders cannot sign in; the Worker checks each path itself) |
+| Access application | `onetray cli (bypass)` on `onetray.app/cli`: Bypass for everyone (an unattended terminal cannot sign in; the Worker checks each request's access token itself). Created by the owner, once: see "Command-line sign-ins" below |
+| Rate limiting bindings | `CLI_LIMIT` (namespace `1001`: 120 requests a minute per client address on `/cli/*`) and `CLI_DEVICE_LIMIT` (namespace `1002`: 10 device-login starts a minute per address), declared in `wrangler.jsonc` and created by `wrangler deploy` |
 
 Infrastructure secrets, set once by whoever deploys (`wrangler secret list` shows names only).
 The owner never sets these:
@@ -79,6 +81,31 @@ Then open <https://onetray.app/accounts>, paste the client ID and secret into "B
 and choose "Connect Basecamp", signing in to Basecamp as yourself (never as an agent's seat).
 Keeping a copy of the client secret in the 1Password "Mate" vault is optional.
 
+## Command-line sign-ins (owner, once)
+
+The onetray command-line tool signs in with a device login approved on `/device` (see
+[onetray.md](onetray.md), "Command-line sign-ins"). Its requests go to `/cli/*`, which must not
+sit behind the `onetray` Access application, because a terminal running unattended cannot
+complete an Access login. Before the first command-line sign-in, the owner adds one Access
+application in the Cloudflare dashboard (Zero Trust, Access, Applications), the same way as the
+webhook bypass:
+
+- Type: Self-hosted. Name: `onetray cli (bypass)`.
+- Application domain: `onetray.app`, path `cli`.
+- One policy: action **Bypass**, include **Everyone**.
+
+Leave `/device` alone: it stays under the `onetray` application, so approving a sign-in needs the
+owner's Access login. Until the bypass exists, terminals get the Access login page instead of
+JSON and cannot sign in; nothing else changes.
+
+Apply `migrations/0006_cli_sign_ins.sql` before deploying the code that uses it (the
+`migrations apply` command above). The rate limiting bindings need no dashboard step.
+
+To check the bypass after deploying, `curl -s -X POST https://onetray.app/cli/v1/device -H
+'content-type: application/json' -d '{"label":"bypass check"}'` must print JSON with a
+`user_code` (the code simply expires unused), and `curl -s https://onetray.app/cli/v1/whoami`
+must print `{"error":"invalid_token",…}` with HTTP 401, not an Access page.
+
 ## Local development
 
 ```sh
@@ -90,6 +117,7 @@ npm run check      # typecheck; Worker tests in workerd and page tests in Node (
 ```
 
 `DEV_ALLOW_LOCAL` is honoured only for requests to localhost, and `.dev.vars` is never deployed.
+Locally, `http://localhost:8787/device` approves a command-line sign-in as `OWNER_EMAIL`.
 
 ## Plan
 
