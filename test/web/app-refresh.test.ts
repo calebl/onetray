@@ -1,12 +1,9 @@
 // Runs public/app.js in Node with a minimal stand-in DOM, to check what the page does when the tab is
 // hidden and shown again. Every element is a forgiving stub; only listeners and fetch calls are recorded.
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import vm from "node:vm";
-import { expect, test } from "vitest";
+// The page is an ES module (it imports accounts-view.js), so it is imported as one, as the browser loads it.
+import { afterEach, expect, test, vi } from "vitest";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../public/app.js"), "utf8");
+afterEach(() => vi.unstubAllGlobals());
 
 function stubElement(): any {
   const listeners: Record<string, Function[]> = {};
@@ -37,12 +34,13 @@ async function boot(path: string) {
     return { ok: true, status: 200, json: async () => body };
   };
   const window: any = stubElement();
-  const context = vm.createContext({
-    window, document, fetch, location: { pathname: path }, history: { pushState() {} },
-    setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
-    Intl, URLSearchParams, Date, Promise, Element: class {}, console, confirm: () => false,
-  });
-  vm.runInContext(source, context);
+  const page = { window, document, fetch, location: { pathname: path }, history: { pushState() {} }, Element: class {}, confirm: () => false };
+  for (const [name, value] of Object.entries(page)) vi.stubGlobal(name, value);
+  const realSetInterval = globalThis.setInterval;
+  vi.stubGlobal("setInterval", () => 0); // the page's 30-second refresh never runs here
+  vi.resetModules(); // a fresh page per boot
+  await import("../../public/app.js");
+  vi.stubGlobal("setInterval", realSetInterval);
   await new Promise((r) => setTimeout(r, 20));
   return { document, fetches };
 }
