@@ -1,11 +1,12 @@
 /**
  * The onetray Worker: the tray API, Basecamp sign-in, webhook wake-ups and the cron sweep.
  * The screen is static assets; only /api/*, /oauth/* and /hooks/* run here.
- * /api/* and /oauth/* answer only the owner (a verified Cloudflare Access identity equal to OWNER_EMAIL);
+ * /api/* and /oauth/* answer only a user (a verified Cloudflare Access identity whose email has a `users` row),
+ * and every read and write they make is that user's own.
  * /hooks/* sits outside Access and is checked here by its random path segment, and only ever wakes a poller.
  */
 import { MAX_SEATS, pollerStub } from "./account";
-import { viewer } from "./access";
+import { viewer, type Viewer } from "./access";
 import { BasecampApi, BasecampError } from "./basecamp/api";
 import { authorizeUrl, exchangeCode, redirectUri } from "./basecamp/oauth";
 import type { Seat } from "./basecamp/reader";
@@ -15,17 +16,18 @@ import {
   defer,
   deleteAccount,
   drop,
-  ensureOwner,
   getAccount,
+  getAccountAnyUser,
   getItem,
   itemLedger,
   listAccounts,
+  listAccountsAllUsers,
   listItems,
   markDisconnected,
   markDone,
   mute,
   newOAuthState,
-  reopenDue,
+  reopenDueAllUsers,
   restoreAccount,
   takeOAuthState,
   undo,
@@ -56,7 +58,7 @@ async function hooks(request: Request, env: Env, parts: string[]): Promise<Respo
   // /hooks/basecamp/<account id>/<random path segment>
   const [source, accountId, secret] = parts;
   if (parts.length !== 3 || request.method !== "POST" || source !== "basecamp" || !accountId || !secret) return new Response("not found", { status: 404 });
-  const acct = await getAccount(env.DB, accountId);
+  const acct = await getAccountAnyUser(env.DB, accountId); // no viewer here: the account id already names its user
   if (!acct || acct.status === "disconnected" || !acct.hook_path || !sameSecret(secret, acct.hook_path)) {
     return new Response("not found", { status: 404 });
   }
@@ -66,24 +68,24 @@ async function hooks(request: Request, env: Env, parts: string[]): Promise<Respo
 
 const NOT_SET_UP = ["Basecamp sign-in is not set up yet", "Enter your Basecamp app's client ID and secret on the Accounts page first."] as const;
 
-async function startBasecamp(env: Env): Promise<Response> {
-  const app = env.TOKEN_KEY ? await basecampApp(env) : null;
+async function startBasecamp(env: Env, who: Viewer): Promise<Response> {
+  const app = env.TOKEN_KEY ? await basecampApp(env, who.userId) : null;
   if (!app) return page(...NOT_SET_UP, 409);
   const state = randomToken();
-  await newOAuthState(env.DB, "basecamp", state);
+  await newOAuthState(env.DB, who.userId, "basecamp", state);
   return Response.redirect(authorizeUrl(env, app, state), 302);
 }
 
-async function basecampCallback(request: Request, env: Env, ownerEmail: string): Promise<Response> {
+async function basecampCallback(request: Request, env: Env, who: Viewer): Promise<Response> {
   const url = new URL(request.url);
   const state = url.searchParams.get("state") ?? "";
   const code = url.searchParams.get("code") ?? "";
-  if (!state || !(await takeOAuthState(env.DB, "basecamp", state))) {
+  if (!state || !(await takeOAuthState(env.DB, who.userId, "basecamp", state))) {
     return page("Sign-in expired", "That sign-in link is stale or was already used. Start again from Accounts.", 400);
   }
   if (url.searchParams.get("error")) return page("Basecamp sign-in was not completed", url.searchParams.get("error")!, 400);
   if (!code) return page("Sign-in expired", "That sign-in callback did not include a code. Start again from Accounts.", 400);
-  const app = await basecampApp(env);
+  const app = await basecampApp(env, who.userId);
   if (!app) return page(...NOT_SET_UP, 409);
   let token;
   try {
@@ -95,14 +97,14 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
   try {
     const auth = await api.authorization();
     const email = auth.identity?.email_address?.trim().toLowerCase() ?? null;
-    if (!email || email !== ownerEmail.trim().toLowerCase()) {
+    if (!email || email !== who.email) {
       return page(
         "That is not the owner's Basecamp identity",
-        `Sign in to Basecamp as ${ownerEmail} and try again. Nothing from this sign-in was stored.`,
+        `Sign in to Basecamp as ${who.email} and try again. Nothing from this sign-in was stored.`,
         403,
       );
     }
-    if ((await agentEmails(env)).includes(email)) {
+    if ((await agentEmails(env, who.userId)).includes(email)) {
       return page("That is an agent's seat", `${email} is listed as an agent seat. Nothing from this sign-in was stored.`, 403);
     }
     const bc3 = (auth.accounts ?? []).filter((a) => a.product === "bc3");
@@ -114,10 +116,9 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
       seats.push({ accountId: a.id, name: a.name, href: a.href, personId: me.id, personSgid: me.attachable_sgid ?? null });
     }
     const identityId = String(auth.identity.id);
-    const id = accountId("basecamp", identityId);
+    const id = accountId(who.userId, "basecamp", identityId);
     const identityName = [auth.identity.first_name, auth.identity.last_name].filter(Boolean).join(" ") || null;
-    await ensureOwner(env.DB, ownerEmail);
-    const existing = await getAccount(env.DB, id);
+    const existing = await getAccount(env.DB, who.userId, id);
     const stub = pollerStub(env, id);
     const attempt = randomToken();
     let accountSaved = false;
@@ -135,14 +136,14 @@ async function basecampCallback(request: Request, env: Env, ownerEmail: string):
       } catch {}
       if (!ownsAttempt) throw e;
       if (accountSaved) {
-        if (existing) await restoreAccount(env.DB, existing);
-        else await deleteAccount(env.DB, id);
+        if (existing) await restoreAccount(env.DB, who.userId, existing);
+        else await deleteAccount(env.DB, who.userId, id);
       }
       if (!existing) {
         try {
           await stub.disconnect();
         } catch {}
-        await markDisconnected(env.DB, id);
+        await markDisconnected(env.DB, who.userId, id);
       }
       throw e;
     }
@@ -164,7 +165,8 @@ async function body(request: Request): Promise<Record<string, unknown>> {
   }
 }
 
-async function api(request: Request, env: Env, parts: string[], email: string): Promise<Response> {
+async function api(request: Request, env: Env, parts: string[], who: Viewer): Promise<Response> {
+  const { userId } = who;
   const method = request.method;
   const url = new URL(request.url);
   if (method !== "GET") {
@@ -185,8 +187,8 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     if (!Number.isInteger(offset) || offset < 0) return json({ error: "offset must be a non-negative integer" }, 400);
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) return json({ error: "limit must be an integer from 1 to 200" }, 400);
     const [page, n] = await Promise.all([
-      listItems(env.DB, { view, source: url.searchParams.get("source"), offset, limit: limit + 1 }),
-      counts(env.DB),
+      listItems(env.DB, userId, { view, source: url.searchParams.get("source"), offset, limit: limit + 1 }),
+      counts(env.DB, userId),
     ]);
     return json({ items: page.slice(0, limit), counts: n, offset, limit, has_more: page.length > limit });
   }
@@ -195,36 +197,36 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     const id = Number(idPart);
     if (!Number.isInteger(id)) return json({ error: "bad item id" }, 400);
     if (parts.length === 2 && method === "GET") {
-      const item = await getItem(env.DB, id);
-      return item ? json({ item, ledger: await itemLedger(env.DB, id) }) : json({ error: "no such item" }, 404);
+      const item = await getItem(env.DB, userId, id);
+      return item ? json({ item, ledger: await itemLedger(env.DB, userId, id) }) : json({ error: "no such item" }, 404);
     }
     if (parts.length !== 3 || method !== "POST") return json({ error: "method not allowed" }, 405);
     const b = await body(request);
     if (verb === "done") {
       const via = b.via === undefined ? "tray" : String(b.via);
       if (via !== "tray" && via !== "source") return json({ error: "via must be tray or source" }, 400);
-      await markDone(env.DB, id, via);
-    } else if (verb === "defer") await defer(env.DB, id, String(b.until ?? ""));
-    else if (verb === "drop") await drop(env.DB, id, typeof b.reason === "string" ? b.reason : null);
+      await markDone(env.DB, userId, id, via);
+    } else if (verb === "defer") await defer(env.DB, userId, id, String(b.until ?? ""));
+    else if (verb === "drop") await drop(env.DB, userId, id, typeof b.reason === "string" ? b.reason : null);
     else if (verb === "mute") {
       const scope = String(b.scope ?? "") as MuteScope;
       if (!SCOPES.includes(scope)) return json({ error: "scope must be thread, sender or container" }, 400);
-      return json({ ok: true, ...(await mute(env.DB, id, scope)) });
-    } else if (verb === "undo") await undo(env.DB, id);
+      return json({ ok: true, ...(await mute(env.DB, userId, id, scope)) });
+    } else if (verb === "undo") await undo(env.DB, userId, id);
     else return json({ error: "unknown verb" }, 404);
     return json({ ok: true });
   }
 
   if (parts.length === 1 && head === "accounts" && method === "GET") {
-    const rows = await listAccounts(env.DB);
+    const rows = await listAccounts(env.DB, userId);
     const out = await Promise.all(
       rows.map(async (a) => {
         const { hook_path: _secret, ...pub } = a;
         if (a.status === "disconnected") return { ...pub, poller: null };
         const poller = await pollerStub(env, a.id).status();
         if ((a.status === "ok" || a.status === "error") && !poller.connected && !poller.pendingSignIn) {
-          await markDisconnected(env.DB, a.id);
-          const reconciled = await getAccount(env.DB, a.id);
+          await markDisconnected(env.DB, userId, a.id);
+          const reconciled = await getAccount(env.DB, userId, a.id);
           if (!reconciled) return { ...pub, status: "disconnected", status_detail: null, poller };
           const { hook_path: _reconciledSecret, ...reconciledPublic } = reconciled;
           return { ...reconciledPublic, poller };
@@ -236,7 +238,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
   }
 
   if (parts.length === 3 && head === "accounts" && idPart && method === "POST") {
-    const acct = await getAccount(env.DB, idPart);
+    const acct = await getAccount(env.DB, userId, idPart);
     if (!acct) return json({ error: "no such account" }, 404);
     const stub = pollerStub(env, acct.id);
     if (verb === "read") return json({ ok: await stub.wake() });
@@ -248,7 +250,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     }
     if (verb === "disconnect") {
       await stub.disconnect();
-      await markDisconnected(env.DB, acct.id);
+      await markDisconnected(env.DB, userId, acct.id);
       return json({ ok: true });
     }
     if (verb === "webhooks") {
@@ -259,24 +261,24 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
     return json({ error: "unknown action" }, 404);
   }
 
-  // In-app setup: the owner enters each platform's OAuth app here, never as a Worker secret.
+  // In-app setup: the user enters each platform's OAuth app here, never as a Worker secret.
   if (parts.length === 1 && head === "settings" && method === "GET") {
-    return json({ ...(await publicSettings(env)), basecamp_redirect_uri: redirectUri(env) });
+    return json({ ...(await publicSettings(env, userId)), basecamp_redirect_uri: redirectUri(env) });
   }
   if (parts.length === 2 && head === "settings" && idPart === "basecamp" && method === "POST") {
     if (!env.TOKEN_KEY) return json({ error: "TOKEN_KEY is not set on the Worker" }, 503);
     const b = await body(request);
-    await saveBasecampApp(env, email, String(b.client_id ?? ""), String(b.client_secret ?? ""));
-    return json({ ok: true, ...(await publicSettings(env)) });
+    await saveBasecampApp(env, userId, String(b.client_id ?? ""), String(b.client_secret ?? ""));
+    return json({ ok: true, ...(await publicSettings(env, userId)) });
   }
   if (parts.length === 2 && head === "settings" && idPart === "agents" && method === "POST") {
     const b = await body(request);
-    return json({ ok: true, agent_emails: await saveAgentEmails(env, email, String(b.emails ?? "")) });
+    return json({ ok: true, agent_emails: await saveAgentEmails(env, userId, who.email, String(b.emails ?? "")) });
   }
 
   if (parts.length === 1 && head === "doctor" && method === "GET") {
-    const accounts = await listAccounts(env.DB);
-    const settings = await publicSettings(env);
+    const accounts = await listAccounts(env.DB, userId);
+    const settings = await publicSettings(env, userId);
     return json({
       config: {
         access: !!(env.ACCESS_AUD && env.ACCESS_TEAM_DOMAIN),
@@ -286,7 +288,7 @@ async function api(request: Request, env: Env, parts: string[], email: string): 
         agent_emails: settings.agent_emails.length,
       },
       accounts: accounts.map((a) => ({ id: a.id, label: a.label, status: a.status, last_ok_at: a.last_ok_at, detail: a.status_detail })),
-      counts: await counts(env.DB),
+      counts: await counts(env.DB, userId),
     });
   }
 
@@ -302,9 +304,9 @@ export default {
       if (parts[0] === "api" || parts[0] === "oauth") {
         const who = await viewer(request, env);
         if (!who) return parts[0] === "api" ? json({ error: "forbidden" }, 403) : new Response("forbidden", { status: 403 });
-        if (parts[0] === "api") return await api(request, env, parts.slice(1), who.email);
-        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "start" && request.method === "GET") return await startBasecamp(env);
-        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "callback" && request.method === "GET") return await basecampCallback(request, env, who.email);
+        if (parts[0] === "api") return await api(request, env, parts.slice(1), who);
+        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "start" && request.method === "GET") return await startBasecamp(env, who);
+        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "callback" && request.method === "GET") return await basecampCallback(request, env, who);
         return new Response("not found", { status: 404 });
       }
       return env.ASSETS.fetch(request);
@@ -317,17 +319,20 @@ export default {
     }
   },
 
-  /** The repair sweep: every connected account keeps a live alarm, and deferred items whose date came reopen. */
+  /**
+   * The repair sweep, over every user: each connected account keeps a live alarm, and deferred items whose
+   * date came reopen. It has no viewer, so each account is handled as the user its row belongs to.
+   */
   async scheduled(_event: ScheduledController, env: Env): Promise<void> {
-    const reopened = await reopenDue(env.DB);
+    const reopened = await reopenDueAllUsers(env.DB);
     if (reopened) console.log(`cron: ${reopened} deferred item(s) reopened`);
-    for (const a of await listAccounts(env.DB)) {
+    for (const a of await listAccountsAllUsers(env.DB)) {
       if (a.status === "disconnected") continue;
       try {
         const stub = pollerStub(env, a.id);
         const status = await stub.status();
         if ((a.status === "ok" || a.status === "error") && !status.connected && !status.pendingSignIn) {
-          await markDisconnected(env.DB, a.id);
+          await markDisconnected(env.DB, a.user_id, a.id);
           console.log(`cron: ${a.id}: missing grant reconciled as disconnected`);
         } else if (status.connected && a.status !== "reauth" && (await stub.ensureAlarm())) {
           console.log(`cron: ${a.id}: alarm re-armed`);

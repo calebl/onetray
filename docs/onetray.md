@@ -1,25 +1,27 @@
 # onetray: the contract
 
-onetray is one person's single tray. Unread notifications from every account the owner connects
-land in one list, labelled with where they came from, to be processed. It is not a team
-platform: there is one user, no sharing, no per-platform trays, no trays for agents, and no
-delegation. In this version the owner acts where the notification lives: each item links
-back to its source, and the owner marks it done on return.
+onetray is each admitted person's separate tray. Unread notifications from every account they
+connect land in their own list, labelled with where they came from, to be processed. It is not a
+team platform: there is no sharing, no operator view into another person's items, no per-platform
+trays, no trays for agents, and no delegation. The current deployment admits only the owner, who
+acts where the notification lives: each item links back to its source, and the owner marks it done
+on return.
 
 This document is the contract the code keeps. Phase 1 implements it for Basecamp; later
 sources (GitHub, Gmail, Slack) fill the same item, ledger and identity contracts.
 
 ## The hard line
 
-onetray holds only grants the owner made with their own account on each platform. It never
-holds a company-level token, and it never reads or posts for anyone else.
+onetray holds only grants each user made with their own account on each platform. It never holds
+a company-level token, and it never reads or posts for anyone else.
 
-- Every read first checks that the grant still resolves to the Access owner's email and the
-  Basecamp people recorded at sign-in (the identity check below). A grant that resolves to anyone else makes that account do nothing:
-  no read, no item, no write, and a "sign in again" status on the Accounts page.
-- An agent's seat (an email the owner lists under "Agent seats" on the Accounts page, such as
-  firstmate's Basecamp person) can never be connected. Items written by an agent seat are
-  labelled "your agent".
+- Every read first checks that the grant still resolves to that user's Access email and the
+  Basecamp people recorded at sign-in (the identity check below). A grant that resolves to anyone
+  else makes that account do nothing: no read, no item, no write, and a "sign in again" status on
+  the Accounts page.
+- An agent's seat (an email that user lists under "Agent seats" on the Accounts page, such as
+  firstmate's Basecamp person) can never be connected. Items written by an agent seat are labelled
+  "your agent".
 - Tokens are sealed with AES-GCM under `TOKEN_KEY` and stored only in the account's own Durable
   Object. They never reach D1, logs, the screen or the API; status says "connected" or not.
 - Each platform's OAuth app (client ID and secret) is entered once by the owner on the Accounts page;
@@ -44,11 +46,13 @@ The Worker's own infrastructure secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY
 deploy by whoever deploys; the owner never touches them. The Basecamp app is first-time setup:
 once saved, the app cannot be replaced from onetray.
 
-**Later, for other users.** The schema needs no migration: rows carry `user_id`, account ids and
-poller names are scoped as `<user_id>~<source>-<identity id>`, and settings are keyed by user.
-The application change is to derive a user id from each Access identity instead of the current
-`owner` constant and to provide one operator-level Basecamp app so each user only clicks
-Connect. No multi-user UI or Access-policy work is in this version.
+**User scoping in this version.** A request's verified Access email must resolve to a `users` row;
+the owner row has the fixed id `owner` and is created from `OWNER_EMAIL` on first sign-in, while
+unknown emails get 403. Every request read and write is scoped to that immutable user id. OAuth
+state is bound to the user who started it; pollers and webhooks derive the user from the scoped
+account id; cron sweeps every user's accounts and deferred items. The deployed Access policy still
+admits only the owner, and there is no UI to add or remove users, so this stage admits nobody new.
+
 - In phase 1 onetray writes nothing to Basecamp, with one exception the owner must ask for
   explicitly: registering per-project wake webhooks (see "Webhooks").
 
@@ -72,7 +76,7 @@ Every item carries:
 | `received_at` | when onetray stored it |
 | `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<activity stamp>` |
 | `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
-| `user_id` | the owner (`owner`) for every row today, so a second user later is a row and an Access policy, not a migration |
+| `user_id` | the immutable owner of the row (`owner` for the current deployed owner); admitting another user needs a `users` row and Access policy, not a migration |
 
 The screen shows one list with Open, Deferred and Processed, a source filter, and Load more
 for older rows. Load more omits rows already on screen; if items change while paging, switching
@@ -115,7 +119,7 @@ own token, never pushed into the home machine) and `grouped` / `ungrouped` (grou
 
 | Source | Sign-in | Identity check on every read |
 | --- | --- | --- |
-| Basecamp (phase 1) | OAuth 2 at Launchpad; its identity email must equal the Access owner's email | `GET /my/profile.json` per Basecamp account must return the person id recorded at sign-in; Launchpad's `GET /authorization.json` identity id and email are checked at sign-in, after every token refresh and hourly |
+| Basecamp (phase 1) | OAuth 2 at Launchpad; its identity email must equal the signed-in user's Access email | The user row and stored identity email are checked before every read and refresh; `GET /my/profile.json` per Basecamp account must return the person id recorded at sign-in; Launchpad's `GET /authorization.json` identity id and email are checked at sign-in, after every token refresh and hourly |
 | GitHub (later) | OAuth App user token (only an OAuth App or classic PAT can read notifications) | `GET /user` login |
 | Gmail (later) | Personal-mode OAuth client | `users.getProfile` `emailAddress` |
 | Slack (later) | user token (`authed_user`) per workspace | `auth.test` user id equals `authed_user.id` |
@@ -212,7 +216,8 @@ costs latency, never an item, because polling remains the source of truth.
 
 D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
 
-- `users`: the owner, with the email Access signs in as.
+- `users`: one immutable id and Access email per admitted user; ids never contain `~` because it
+  separates the user from the rest of an account id, and the owner row is bootstrapped as `owner`.
 - `accounts`: one row per connected sign-in, keyed as `<user_id>~<source>-<identity id>`, with
   its status (`ok`, `reauth`, `error`, `disconnected`), the cause in one line, the last good
   read, and the webhook path. No token.
@@ -223,9 +228,9 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
   such as `owner/repo#123`, Basecamp recording ids and commit SHAs), `people` (author and later
   participants as `(source, id, name, email)`), `mail_ids` (for email's `Message-ID` chains),
   `identities` (the owner's map of one human across sources), `groups`, and `items.group_id`.
-- `oauth_states`: one row per sign-in started, consumed by its callback within 10 minutes.
-- `settings` (`migrations/0002_settings.sql`): what the owner enters on the Accounts page, per
-  user: `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
+- `oauth_states`: one row per sign-in started, consumable only by the same user within 10 minutes.
+- `settings` (`migrations/0002_settings.sql`): what each user enters on the Accounts page:
+  `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
   (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` preserves existing rows while
   changing account ids to the user-scoped form and marks those accounts for sign-in again. Because
@@ -235,9 +240,10 @@ D1 (`migrations/0001_init.sql` through `0005_item_text_provenance.sql`):
   `reading:*` notification rows as excerpts.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
-grant, the seats (each Basecamp account with the owner's person id there), the notification
-cursors and thread cursors per seat, the round-robin seat resume point, and each project's
-registered webhook id or polling-only classification.
+grant, the seats (each Basecamp account with that user's person id there), the notification cursors
+and thread cursors per seat, the round-robin seat resume point, and each project's registered
+webhook id or polling-only classification. If the account's user row is removed, the poller halts
+before refreshing or reading again.
 
 ## Hosting
 
@@ -249,8 +255,9 @@ forgets its grant but before D1 records it, the Accounts page or next cron sweep
 as disconnected.
 
 Cloudflare Access protects the site; the Worker also verifies the Access JWT itself (RS256
-against the team's keys, issuer, audience, expiry) and requires its email to equal
-`OWNER_EMAIL`. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
+against the team's keys, issuer, audience, expiry) and requires its email to belong to a row in
+`users`; the owner's row is created from `OWNER_EMAIL` the first time it signs in, and no email is
+ever rewritten. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
 `/hooks/*` must bypass Access (Basecamp cannot sign in) and is checked by its random path
 segment. Writes to `/api/*` must be JSON and same-origin.
 

@@ -10,7 +10,7 @@ export interface Env {
   ACCESS_TEAM_DOMAIN: string;
   /** Secret: the Access application's audience tag. Unset: every signed-in path answers 403. */
   ACCESS_AUD?: string;
-  /** Secret: the one email Access may sign in as. Unset: every signed-in path answers 403. */
+  /** Secret: the owner's email; their `users` row is created from it on first sign-in. Unset: every signed-in path answers 403. */
   OWNER_EMAIL?: string;
   /** Sent on every Basecamp request; Basecamp refuses requests without one. */
   USER_AGENT: string;
@@ -19,6 +19,3 @@ export interface Env {
   /** Local development only (.dev.vars): "1" lets localhost requests in as OWNER_EMAIL without Access. */
   DEV_ALLOW_LOCAL?: string;
 }
-
-/** The only user today. Every row carries it, so a second user later needs no migration. */
-export const OWNER_ID = "owner";
