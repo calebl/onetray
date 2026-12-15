@@ -62,13 +62,13 @@ CREATE TABLE items (
 CREATE INDEX items_tray ON items (user_id, state, created_at);
 CREATE INDEX items_thread ON items (user_id, thread_key);
 
--- Append-only: every outcome and every undo is a new line, never an edit.
+-- Append-only: every arrival, outcome, upgrade and reopening is a new line, never an edit.
 CREATE TABLE ledger (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id    TEXT NOT NULL REFERENCES users(id),
   item_id    INTEGER REFERENCES items(id),
-  event      TEXT NOT NULL,   -- 'received' | 'done' | 'deferred' | 'dismissed' | 'muted' | 'skipped' | 'reopened' | 'unmuted'
-  via        TEXT,            -- done: 'source' (routed back) | later 'reply'; reopened: 'undo' | 'defer'
+  event      TEXT NOT NULL,   -- 'received' | 'upgraded' | 'done' | 'deferred' | 'dismissed' | 'muted' | 'skipped' | 'reopened' | 'unmuted'
+  via        TEXT,            -- done: 'tray' | 'source' | later 'reply'; reopened: 'undo' | 'defer' | 'source' | 'unmute'
   until      TEXT,            -- deferred
   reason     TEXT,            -- dismissed, skipped
   rule_id    INTEGER,         -- muted, skipped, unmuted

@@ -40,7 +40,7 @@ function newUserCode(): string {
   return out;
 }
 
-/** A stored user code as the user reads it: `KQ7M-4TZP`. */
+/** A stored user code as the user reads it: `KQJM-TZPB`. */
 export function formatUserCode(code: string): string {
   return `${code.slice(0, 4)}-${code.slice(4)}`;
 }

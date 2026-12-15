@@ -227,7 +227,7 @@ hint is a later addition and will only ever say "read now".
 **Device login** (the shape of RFC 8628's device authorization grant):
 
 1. The terminal calls `POST /cli/v1/device` with `{"label": "<hostname and purpose>"}`. It gets a
-   `device_code` (32 random bytes; only the terminal holds it), a `user_code` such as `KQ7M-TZPB`
+   `device_code` (32 random bytes; only the terminal holds it), a `user_code` such as `KQJM-TZPB`
    (8 consonants), `verification_uri` (`https://onetray.app/device`), `expires_in` (600 seconds)
    and `interval` (5 seconds).
 2. The user opens `/device` (behind Access, like the app), types the code, and sees the terminal's
@@ -243,9 +243,10 @@ hint is a later addition and will only ever say "read now".
 
 **The token.** `ot_` plus 32 random bytes (base64url). It belongs to the user who approved it and
 reads only that user's rows. D1 keeps only its SHA-256 hash (and only the hash of a device code),
-so a D1 export holds nothing that signs in. Every `/cli/v1/*` request other than the device login
-sends `Authorization: Bearer <token>`; a missing, unknown or revoked token, or one whose user row
-is gone, answers 401. Its only scope is `read`: the stream, acknowledgements, `whoami` and logout.
+so a D1 export holds nothing that signs in. Every `/cli/v1/*` request other than the device-login
+start and token poll sends `Authorization: Bearer <token>`; a missing, unknown or revoked token,
+or one whose user row is gone, answers 401. Its only scope is `read`: the stream,
+acknowledgements, `whoami` and logout.
 It never reaches settings, accounts, users, other tokens or the website's `/api`, which stay behind
 Access. Use is recorded (`last_used_at`) at most once a minute.
 
@@ -260,8 +261,8 @@ events after the cursor, oldest first: `{"events": [{"seq", "event", "via", "at"
 - An event is a ledger line that brings an item to the user's attention: `received`, `upgraded`,
   or `reopened` with `via: source`. A line a mute rule covers names that rule and is never
   streamed, and the user's own verbs are never streamed. Which lines are events is fixed when each
-  line is written, so a replayed range always gives the same events. `item` is the item as it is
-  now, with its full text.
+  line is written, so a replayed range selects the same ledger events. `item` is the item as it is
+  now, including its stored text and `text_is_excerpt` provenance.
 - The cursor is the ledger id (`seq`). D1 commits one write at a time, so ids appear in order: a
   reader that sees line N has seen every line before it. Each read stops at the user's newest
   ledger line at that moment (`head`). `next` is where the following read starts: the last
@@ -277,11 +278,13 @@ events after the cursor, oldest first: `{"events": [{"seq", "event", "via", "at"
   so `kept_after` is 0 (the per-user `settings` key `stream.trimmed_through`, absent).
 
 **Acknowledgements.** `POST /cli/v1/ack {"consumer": "<name>", "through": <seq>}` records how far
-one named consumer (a terminal, a home) delivered. The cursor only moves forward, and `through`
-may not pass the user's `head`. A user keeps at most 20 consumers. `GET /cli/v1/whoami` returns
-the user, the token (id, label, scopes), `head` and each consumer's `acked_through`, so a fresh
-install of a consumer can resume where it left off; Accounts shows each consumer's cursor, how
-many events wait past it, and when it was last seen.
+one named consumer (a terminal, a home) delivered. Names are 1 to 64 characters, starting with a
+letter or digit and then using letters, digits, dots, dashes or underscores. The cursor only moves
+forward, and `through` may not pass the user's `head`. A user keeps at most 20 consumers;
+acknowledging a new name beyond that is refused. `GET /cli/v1/whoami` returns the user, the token
+(id, label, scopes, `created_at`), `head` and each consumer's `acked_through`, so a fresh install
+of a consumer can resume where it left off. Accounts shows each consumer's cursor, how many
+events wait past it, and when it was last seen.
 
 **Rate limits.** `/cli/*` sits outside Access, so every request is limited by client address
 before any D1 work (120 a minute), and starting a device login has its own tighter limit (10 a
@@ -315,8 +318,9 @@ D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
   `reading:*` notification rows as excerpts.
 - `0006_cli_sign_ins.sql` adds command-line sign-ins: `api_tokens` (id, user, approver, label,
   scopes, the token's hash, created, last used, revoked), `device_codes` (the device code's hash,
-  the user code, label, address, status, approver, expiry; deleted once collected, denied or
-  expired) and `consumers` (each consumer's `acked_through` and last seen), plus a
+  the user code, label, address, status, approver and expiry; deleted when collected, when a
+  denial or expiry is polled, or when a later sign-in start cleans expired rows) and `consumers`
+  (each consumer's `acked_through` and last seen), plus a
   `ledger (user_id, id)` index for the stream. It also names the mute rule on the `received` line
   of each earlier arrival that rule skipped (the `skipped` line written right after it in the same
   transaction), so the stream leaves those arrivals out.
