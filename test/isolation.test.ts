@@ -35,7 +35,7 @@ const B: Person = { userId: B_ID, email: "b@example.com", identity: B_IDENTITY, 
 /** Every table that holds a user's rows, children first (D1 enforces the foreign keys). */
 const OWNED_TABLES = [
   "links", "mail_ids", "people", "ledger", "rules", "items", "identities", "groups", "oauth_states", "settings", "accounts",
-  "api_tokens", "device_codes", "consumers",
+  "api_token_hashes", "api_tokens", "device_codes", "consumers",
 ];
 
 let bc: FakeBasecamp;

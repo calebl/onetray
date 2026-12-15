@@ -23,6 +23,7 @@ export function cliTokenLine(token, when) {
   return [
     `Signed in ${when(token.created_at)}`,
     token.last_used_at ? `last used ${when(token.last_used_at)}` : "never used",
+    ...(token.refresh_expires_at ? [`ends if unused until ${when(token.refresh_expires_at)}`] : []),
     scopes.length === 1 && scopes[0] === "read" ? "read only" : `scopes: ${scopes.join(", ") || "none"}`,
   ].join(" · ");
 }

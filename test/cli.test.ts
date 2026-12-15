@@ -80,20 +80,26 @@ function decide(email: string, code: string, decision: string, origin: string | 
   return browser(email, "/device", { method: "POST", headers, body: new URLSearchParams({ code, decision }).toString() });
 }
 
-async function poll(deviceCode: string): Promise<{ status: number; body: Record<string, unknown> }> {
+async function poll(deviceCode: string): Promise<{ status: number; body: Record<string, unknown>; headers: Headers }> {
   // Each poll is a fresh one as far as the interval goes: the device login's last poll is moved back first.
   await env.DB.prepare("UPDATE device_codes SET last_polled_at = NULL").run();
   const res = await post("/cli/v1/device/token", { device_code: deviceCode });
-  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  return { status: res.status, body: (await res.json()) as Record<string, unknown>, headers: res.headers };
 }
 
 /** The whole device login for `who`: start, approve on /device, collect. */
-async function signIn(who: Person, label = `${who.userId} terminal`): Promise<{ token: string; tokenId: string }> {
+async function signIn(who: Person, label = `${who.userId} terminal`): Promise<{ token: string; refresh: string; tokenId: string }> {
   const started = await startLogin(label);
   expect((await decide(who.email, started.user_code, "approve")).status).toBe(200);
   const r = await poll(started.device_code);
   expect(r.status).toBe(200);
-  return { token: String(r.body.access_token), tokenId: String(r.body.token_id) };
+  return { token: String(r.body.access_token), refresh: String(r.body.refresh_token), tokenId: String(r.body.token_id) };
+}
+
+/** The refresh exchange: a new access and refresh token for the old refresh token. */
+async function refresh(refreshToken: string, grantType = "refresh_token"): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await post("/cli/v1/token", { grant_type: grantType, refresh_token: refreshToken });
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
 }
 
 function item(key: string, o: Partial<NewItem> = {}): NewItem {
@@ -221,9 +227,18 @@ describe("the device login", () => {
     expect((await decide(A.email, started.user_code, "approve")).status).toBe(200);
     const issued = await poll(started.device_code);
     expect(issued.status).toBe(200);
-    expect(issued.body).toMatchObject({ token_type: "Bearer", scope: "read", user: { id: "owner", email: "owner@example.com" } });
+    expect(issued.body).toMatchObject({
+      token_type: "Bearer",
+      expires_in: 3600,
+      refresh_token_expires_in: 30 * 24 * 3600,
+      scope: "read",
+      user: { id: "owner", email: "owner@example.com" },
+    });
+    expect(issued.headers.get("cache-control")).toBe("no-store");
     const token = String(issued.body.access_token);
+    const refreshToken = String(issued.body.refresh_token);
     expect(token).toMatch(/^ot_[A-Za-z0-9_-]{43}$/);
+    expect(refreshToken).toMatch(/^otr_[A-Za-z0-9_-]{43}$/);
 
     // Collected once: the device code is consumed.
     expect((await poll(started.device_code)).body).toEqual({ error: "invalid_grant" });
@@ -234,9 +249,14 @@ describe("the device login", () => {
     expect(await who.json()).toMatchObject({ user: { id: "owner", email: "owner@example.com" }, token: { id: issued.body.token_id, label: "laptop.local: onetray follow", scopes: ["read"] } });
 
     // D1 holds only hashes.
-    const rows = JSON.stringify((await env.DB.prepare("SELECT * FROM api_tokens").all()).results);
-    expect(rows).not.toContain(token);
-    expect(rows).not.toContain(token.slice(3));
+    const rows = JSON.stringify([
+      ...(await env.DB.prepare("SELECT * FROM api_tokens").all()).results,
+      ...(await env.DB.prepare("SELECT * FROM api_token_hashes").all()).results,
+    ]);
+    for (const secret of [token, refreshToken, started.device_code]) {
+      expect(rows).not.toContain(secret);
+      expect(rows).not.toContain(secret.replace(/^otr?_/, ""));
+    }
     expect(rows).toContain('"user_id":"owner"');
   });
 
@@ -274,7 +294,7 @@ describe("the device login", () => {
     expect((await decide(B.email, started.user_code, "approve")).status).toBe(200);
     // Removal deletes every row the user owns, their approved device login included, then the user.
     await env.DB.batch([
-      ...["device_codes", "api_tokens", "accounts"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(B.userId)),
+      ...["device_codes", "api_token_hashes", "api_tokens", "accounts"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(B.userId)),
       env.DB.prepare("DELETE FROM users WHERE id = ?").bind(B.userId),
     ]);
     expect((await poll(started.device_code)).body).toEqual({ error: "invalid_grant" });
@@ -316,7 +336,114 @@ describe("token scope", () => {
     expect((await terminal("/cli/v1/events?after=0", { token: "nope" })).status).toBe(401);
     const unknown = await terminal("/cli/v1/events?after=0", { token: `ot_${"A".repeat(43)}` });
     expect(unknown.status).toBe(401);
-    expect(unknown.headers.get("www-authenticate")).toContain("Bearer");
+    expect(await unknown.json()).toMatchObject({ error: "invalid_token" });
+    expect(unknown.headers.get("www-authenticate")).toContain('Bearer realm="onetray", error="invalid_token"');
+  });
+
+  it("never takes a refresh token as a bearer token", async () => {
+    const a = await signIn(A);
+    expect((await terminal("/cli/v1/whoami", { token: a.refresh })).status).toBe(401);
+  });
+});
+
+describe("refresh", () => {
+  it("an access token expires after its hour and answers 401 invalid_token", async () => {
+    const a = await signIn(A);
+    expect((await terminal("/cli/v1/whoami", { token: a.token })).status).toBe(200);
+    await env.DB.prepare("UPDATE api_token_hashes SET expires_at = '2000-01-01T00:00:00.000Z' WHERE kind = 'access'").run();
+    const expired = await terminal("/cli/v1/events?after=0", { token: a.token });
+    expect(expired.status).toBe(401);
+    expect(await expired.json()).toEqual({ error: "invalid_token", error_description: "the access token expired; refresh it" });
+  });
+
+  it("rotates: each refresh returns a new pair, and the old refresh token is consumed", async () => {
+    const a = await signIn(A, "laptop");
+    const first = await refresh(a.refresh);
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ token_type: "Bearer", expires_in: 3600, scope: "read", token_id: a.tokenId, user: { id: "owner" } });
+    const access2 = String(first.body.access_token);
+    const refresh2 = String(first.body.refresh_token);
+    expect(access2).not.toBe(a.token);
+    expect(refresh2).not.toBe(a.refresh);
+    expect((await terminal("/cli/v1/whoami", { token: access2 })).status).toBe(200);
+
+    const second = await refresh(refresh2);
+    expect(second.status).toBe(200);
+    expect((await terminal("/cli/v1/whoami", { token: String(second.body.access_token) })).status).toBe(200);
+
+    // Still one sign-in on Accounts, its unused expiry renewed.
+    const listed = (await (await browser(A.email, "/api/cli")).json()) as { tokens: Array<{ id: string; refresh_expires_at: string }> };
+    expect(listed.tokens.map((t) => t.id)).toEqual([a.tokenId]);
+    expect(Date.parse(listed.tokens[0]!.refresh_expires_at)).toBeGreaterThan(Date.now() + 29 * 24 * 3600 * 1000);
+  });
+
+  it("a consumed refresh token used again revokes the whole sign-in", async () => {
+    const a = await signIn(A);
+    const other = await signIn(A, "other terminal");
+    const next = await refresh(a.refresh);
+    expect(next.status).toBe(200);
+
+    const replay = await refresh(a.refresh);
+    expect(replay.status).toBe(400);
+    expect(replay.body).toMatchObject({ error: "invalid_grant" });
+    expect(String(replay.body.error_description)).toContain("already used");
+
+    // Every token of that sign-in is dead, including the pair the first refresh issued.
+    expect((await terminal("/cli/v1/whoami", { token: String(next.body.access_token) })).status).toBe(401);
+    expect((await terminal("/cli/v1/whoami", { token: a.token })).status).toBe(401);
+    expect((await refresh(String(next.body.refresh_token))).body).toMatchObject({ error: "invalid_grant" });
+    const row = await env.DB.prepare("SELECT revoked_at FROM api_tokens WHERE id = ?").bind(a.tokenId).first<{ revoked_at: string | null }>();
+    expect(row!.revoked_at).toBeTruthy();
+    // Another sign-in of the same user is untouched.
+    expect((await terminal("/cli/v1/whoami", { token: other.token })).status).toBe(200);
+    expect((await refresh(other.refresh)).status).toBe(200);
+  });
+
+  it("two refreshes racing with one refresh token issue at most one pair, and revoke the sign-in", async () => {
+    const a = await signIn(A);
+    const results = await Promise.all([refresh(a.refresh), refresh(a.refresh)]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    const winner = results.find((r) => r.status === 200)!;
+    expect((await terminal("/cli/v1/whoami", { token: String(winner.body.access_token) })).status).toBe(401);
+    const row = await env.DB.prepare("SELECT revoked_at FROM api_tokens WHERE id = ?").bind(a.tokenId).first<{ revoked_at: string | null }>();
+    expect(row!.revoked_at).toBeTruthy();
+  });
+
+  it("refuses an unknown, expired or wrong-kind refresh token, and an unsupported grant", async () => {
+    const a = await signIn(A);
+    expect((await refresh(`otr_${"A".repeat(43)}`)).body).toMatchObject({ error: "invalid_grant" });
+    expect((await refresh(a.token)).body).toMatchObject({ error: "invalid_grant" }); // an access token is not a refresh token
+    expect((await refresh(a.refresh, "password")).body).toEqual({ error: "unsupported_grant_type" });
+    const missing = await post("/cli/v1/token", { grant_type: "refresh_token" });
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toMatchObject({ error: "invalid_request" });
+
+    // Unused past its lifetime: refused, and not mistaken for a replay.
+    await env.DB.prepare("UPDATE api_token_hashes SET expires_at = '2000-01-01T00:00:00.000Z' WHERE kind = 'refresh'").run();
+    expect((await refresh(a.refresh)).body).toMatchObject({ error: "invalid_grant" });
+    const row = await env.DB.prepare("SELECT revoked_at FROM api_tokens WHERE id = ?").bind(a.tokenId).first<{ revoked_at: string | null }>();
+    expect(row!.revoked_at).toBeNull();
+  });
+
+  it("revoke and logout end the sign-in's refresh tokens too", async () => {
+    const one = await signIn(A, "one");
+    const two = await signIn(A, "two");
+    expect((await post("/cli/v1/logout", {}, { token: one.token })).status).toBe(200);
+    expect((await refresh(one.refresh)).body).toMatchObject({ error: "invalid_grant" });
+
+    const revoked = await browser(A.email, `/api/cli/tokens/${two.tokenId}/revoke`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    expect(revoked.status).toBe(200);
+    expect((await refresh(two.refresh)).body).toMatchObject({ error: "invalid_grant" });
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM api_token_hashes").first<{ n: number }>())!.n).toBe(0);
+  });
+
+  it("a removed user's refresh token is refused", async () => {
+    const b = await signIn(B);
+    await env.DB.batch([
+      ...["api_token_hashes", "api_tokens", "accounts"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(B.userId)),
+      env.DB.prepare("DELETE FROM users WHERE id = ?").bind(B.userId),
+    ]);
+    expect((await refresh(b.refresh)).body).toMatchObject({ error: "invalid_grant" });
   });
 });
 
@@ -349,7 +476,7 @@ describe("revocation", () => {
   it("a removed user's tokens are refused", async () => {
     const b = await signIn(B);
     await env.DB.batch([
-      ...["ledger", "items", "api_tokens", "consumers", "accounts"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(B.userId)),
+      ...["ledger", "items", "api_token_hashes", "api_tokens", "consumers", "accounts"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(B.userId)),
       env.DB.prepare("DELETE FROM users WHERE id = ?").bind(B.userId),
     ]);
     expect((await terminal("/cli/v1/whoami", { token: b.token })).status).toBe(401);

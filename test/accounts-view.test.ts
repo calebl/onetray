@@ -42,9 +42,9 @@ describe("command-line sign-ins", () => {
   const when = (iso: string) => `<${iso}>`;
 
   it("describes a sign-in: when it was made, when it was last used, and that it reads only", () => {
-    const token = { id: "tok_1", label: "laptop", scopes: "read", created_at: "c", last_used_at: "u" };
-    expect(cliTokenLine(token, when)).toBe("Signed in <c> · last used <u> · read only");
-    expect(cliTokenLine({ ...token, last_used_at: null }, when)).toBe("Signed in <c> · never used · read only");
+    const token = { id: "tok_1", label: "laptop", scopes: "read", created_at: "c", last_used_at: "u", refresh_expires_at: "e" };
+    expect(cliTokenLine(token, when)).toBe("Signed in <c> · last used <u> · ends if unused until <e> · read only");
+    expect(cliTokenLine({ ...token, last_used_at: null, refresh_expires_at: null }, when)).toBe("Signed in <c> · never used · read only");
   });
 
   it("describes a consumer's progress through the stream", () => {

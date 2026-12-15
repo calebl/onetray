@@ -236,23 +236,44 @@ hint is a later addition and will only ever say "read now".
    own origin.
 3. The terminal polls `POST /cli/v1/device/token` with `{"device_code": "..."}`. Until a decision
    it gets 400 `authorization_pending` (or `slow_down` when it polls faster than the interval).
-   Once approved it gets the token once, `{"access_token": "ot_…", "token_type": "Bearer",
-   "scope": "read", "token_id", "user": {"id", "email"}}`, and the device code is consumed in the
-   same transaction. A denied login answers `access_denied`, an expired one `expired_token`, and
-   an unknown or already collected one `invalid_grant`.
+   Once approved it gets its first tokens once, in the OAuth token response shape:
+   `{"access_token": "ot_…", "token_type": "Bearer", "expires_in": 3600, "refresh_token":
+   "otr_…", "refresh_token_expires_in": 2592000, "scope": "read", "token_id", "user": {"id",
+   "email"}}`. The sign-in is made and the device code consumed in the same transaction. A denied
+   login answers `access_denied`, an expired one `expired_token`, and an unknown or already
+   collected one `invalid_grant`.
 
-**The token.** `ot_` plus 32 random bytes (base64url). It belongs to the user who approved it and
-reads only that user's rows. D1 keeps only its SHA-256 hash (and only the hash of a device code),
-so a D1 export holds nothing that signs in. Every `/cli/v1/*` request other than the device-login
-start and token poll sends `Authorization: Bearer <token>`; a missing, unknown or revoked token,
-or one whose user row is gone, answers 401. Its only scope is `read`: the stream,
-acknowledgements, `whoami` and logout.
-It never reaches settings, accounts, users, other tokens or the website's `/api`, which stay behind
-Access. Use is recorded (`last_used_at`) at most once a minute.
+**The tokens.** A sign-in belongs to the user who approved it and reads only that user's rows. It
+holds two kinds of token, each a prefix plus 32 random bytes (base64url):
 
-**Revocation** takes effect on the token's next request: Accounts lists "Command-line sign-ins"
-(label, when made, last used) with Revoke, and `POST /cli/v1/logout` revokes the calling token.
-Removing a user removes their tokens with their rows.
+- An **access token** (`ot_…`) lasts one hour. Every `/cli/v1/*` request other than the device
+  login and the refresh exchange sends it as `Authorization: Bearer <access token>`. An expired,
+  unknown or revoked one, a refresh token, or one whose user row is gone answers 401
+  `{"error": "invalid_token", "error_description"}` with a matching `WWW-Authenticate` header;
+  the description says whether to refresh or sign in again.
+- A **refresh token** (`otr_…`) lasts 30 days unused. `POST /cli/v1/token` with
+  `{"grant_type": "refresh_token", "refresh_token": "otr_…"}` answers the same token response
+  with a new access token and a new refresh token (30 days again), and consumes the old refresh
+  token in the same transaction. An access token already issued keeps working until its hour ends.
+  An unknown, expired or revoked refresh token answers 400 `invalid_grant`; any other grant type
+  answers `unsupported_grant_type`.
+- **Replay.** A consumed refresh token presented again (by a second process, or by someone who
+  copied it) revokes the whole sign-in and answers `invalid_grant`: every access and refresh token
+  of that sign-in is refused from then on, and the terminal must sign in again. Two refreshes
+  racing with one refresh token issue at most one new pair, and also revoke the sign-in. A terminal
+  should therefore refresh from one process at a time per sign-in.
+
+D1 keeps only SHA-256 hashes of tokens and of device codes, so a D1 export holds nothing that
+signs in. A consumed refresh token's hash is kept until it would have expired, to recognise a
+replay; expired hashes are deleted when a later sign-in starts. A sign-in's only scope is `read`:
+the stream, acknowledgements, `whoami` and logout. It never reaches settings, accounts, users,
+other sign-ins or the website's `/api`, which stay behind Access. Use is recorded
+(`last_used_at`) at most once a minute.
+
+**Revocation** ends the whole sign-in, refresh tokens included, from its next request: Accounts
+lists "Command-line sign-ins" (label, when made, last used, when it ends if unused) with Revoke,
+and `POST /cli/v1/logout` revokes the calling sign-in. A sign-in unused for 30 days ends on its
+own and leaves the list. Removing a user removes their sign-ins with their rows.
 
 **The stream.** `GET /cli/v1/events?after=<cursor>&limit=<1-200, default 50>` returns the user's
 events after the cursor, oldest first: `{"events": [{"seq", "event", "via", "at", "item"}],
@@ -281,8 +302,8 @@ events after the cursor, oldest first: `{"events": [{"seq", "event", "via", "at"
 one named consumer (a terminal, a home) delivered. Names are 1 to 64 characters, starting with a
 letter or digit and then using letters, digits, dots, dashes or underscores. The cursor only moves
 forward, and `through` may not pass the user's `head`. A user keeps at most 20 consumers;
-acknowledging a new name beyond that is refused. `GET /cli/v1/whoami` returns the user, the token
-(id, label, scopes, `created_at`), `head` and each consumer's `acked_through`, so a fresh install
+acknowledging a new name beyond that is refused. `GET /cli/v1/whoami` returns the user, the sign-in
+(id, label, scopes, `created_at`, and the access token's `expires_at`), `head` and each consumer's `acked_through`, so a fresh install
 of a consumer can resume where it left off. Accounts shows each consumer's cursor, how many
 events wait past it, and when it was last seen.
 
@@ -316,8 +337,10 @@ D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
   unscoped id; that prerequisite holds for the one deployment;
   `0005_item_text_provenance.sql` records whether stored item text is an excerpt and marks existing
   `reading:*` notification rows as excerpts.
-- `0006_cli_sign_ins.sql` adds command-line sign-ins: `api_tokens` (id, user, approver, label,
-  scopes, the token's hash, created, last used, revoked), `device_codes` (the device code's hash,
+- `0006_cli_sign_ins.sql` adds command-line sign-ins: `api_tokens` (one row per sign-in: id, user,
+  approver, label, scopes, created, last used, when its refresh token expires unused, revoked),
+  `api_token_hashes` (the hash of every access and refresh token, its kind and expiry, and for a
+  refresh token when it was consumed and by which), `device_codes` (the device code's hash,
   the user code, label, address, status, approver and expiry; deleted when collected, when a
   denial or expiry is polled, or when a later sign-in start cleans expired rows) and `consumers`
   (each consumer's `acked_through` and last seen), plus a

@@ -3,9 +3,9 @@
  *
  * /cli/v1/* sits outside Cloudflare Access (an unattended terminal cannot complete an Access login), so the
  * Worker checks it here: every request is rate limited by client address before any D1 work, the device-login
- * start has a tighter limit of its own, and everything but the device login needs a live bearer token. A token
- * acts only for the user who approved it, and only with its scopes; it never reaches settings, accounts,
- * users or other tokens, which stay on the website behind Access.
+ * start has a tighter limit of its own, and everything but the device login and the refresh exchange needs a live
+ * access token (an hour) as its bearer token. A sign-in acts only for the user who approved it, and only with its
+ * scopes; it never reaches settings, accounts, users or other sign-ins, which stay on the website behind Access.
  *
  * /device is the approval page. It sits behind Access like /api, and only the signed-in user can approve a
  * sign-in, always for themselves.
@@ -21,9 +21,11 @@ import {
   normalizeUserCode,
   pendingDevice,
   pollDevice,
+  refreshSignIn,
   revokeToken,
   startDevice,
   tokenPrincipal,
+  type Issued,
   type TokenPrincipal,
 } from "./tokens";
 import { json } from "./util";
@@ -46,11 +48,34 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   }
 }
 
-function unauthorized(message: string): Response {
-  return json({ error: message }, 401, { "www-authenticate": 'Bearer realm="onetray"' });
+/** RFC 6750 §3.1: a refused bearer token answers 401 `invalid_token`; the description says what to do next. */
+function unauthorized(description: string): Response {
+  return json({ error: "invalid_token", error_description: description }, 401, {
+    "www-authenticate": `Bearer realm="onetray", error="invalid_token", error_description="${description}"`,
+  });
 }
 
-async function bearer(request: Request, env: Env): Promise<TokenPrincipal | null> {
+// RFC 6749 §5.1: a token response is never cached.
+const NO_STORE = { pragma: "no-cache" };
+
+function tokenResponse(r: Issued): Response {
+  return json(
+    {
+      access_token: r.accessToken,
+      token_type: "Bearer",
+      expires_in: r.expiresIn,
+      refresh_token: r.refreshToken,
+      refresh_token_expires_in: r.refreshExpiresIn,
+      scope: r.scopes.join(" "),
+      token_id: r.tokenId,
+      user: { id: r.userId, email: r.email },
+    },
+    200,
+    NO_STORE,
+  );
+}
+
+async function bearer(request: Request, env: Env): Promise<TokenPrincipal | "expired" | null> {
   const header = request.headers.get("authorization") ?? "";
   const m = /^Bearer\s+(\S+)$/i.exec(header.trim());
   return m ? tokenPrincipal(env.DB, m[1]!) : null;
@@ -88,18 +113,29 @@ export async function cli(request: Request, env: Env, parts: string[]): Promise<
   if (head === "device" && sub === "token" && method === "POST") {
     const b = await jsonBody(request);
     const r = await pollDevice(env.DB, typeof b.device_code === "string" ? b.device_code : "");
-    if (r.status !== "issued") return json({ error: r.status }, 400);
-    return json({ access_token: r.token, token_type: "Bearer", scope: r.scopes.join(" "), token_id: r.tokenId, user: { id: r.userId, email: r.email } });
+    return r.status === "issued" ? tokenResponse(r) : json({ error: r.status }, 400, NO_STORE);
+  }
+  if (head === "token" && !sub && method === "POST") {
+    const b = await jsonBody(request);
+    if (b.grant_type !== "refresh_token") return json({ error: "unsupported_grant_type" }, 400, NO_STORE);
+    if (typeof b.refresh_token !== "string" || !b.refresh_token) return json({ error: "invalid_request", error_description: "refresh_token is required" }, 400, NO_STORE);
+    const r = await refreshSignIn(env.DB, b.refresh_token);
+    if (r.status === "issued") return tokenResponse(r);
+    const why = r.replay
+      ? "that refresh token was already used, so this sign-in is revoked; sign in again"
+      : "the refresh token is unknown, expired or revoked; sign in again";
+    return json({ error: "invalid_grant", error_description: why }, 400, NO_STORE);
   }
 
   const who = await bearer(request, env);
-  if (!who) return unauthorized("sign in again: this token is missing, unknown or revoked");
-  if (!who.scopes.includes("read")) return json({ error: "this token may not read the stream" }, 403);
+  if (who === "expired") return unauthorized("the access token expired; refresh it");
+  if (!who) return unauthorized("the access token is missing, unknown or revoked; refresh it, or sign in again");
+  if (!who.scopes.includes("read")) return json({ error: "insufficient_scope", error_description: "this token may not read the stream" }, 403);
 
   if (head === "whoami" && !sub && method === "GET") {
     return json({
       user: { id: who.userId, email: who.email },
-      token: { id: who.tokenId, label: who.label, scopes: who.scopes, created_at: who.createdAt },
+      token: { id: who.tokenId, label: who.label, scopes: who.scopes, created_at: who.createdAt, expires_at: who.expiresAt },
       head: await streamHead(env.DB, who.userId),
       consumers: await listConsumers(env.DB, who.userId),
     });

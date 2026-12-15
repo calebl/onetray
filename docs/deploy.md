@@ -11,7 +11,7 @@ onetray runs as one Cloudflare Worker named `onetray` on the `onetray.app` custo
 | Durable Object | `AccountPoller` (SQLite-backed), one per connected sign-in |
 | Access application | `onetray` on `onetray.app`: allow only the owner's email; session 168 hours |
 | Access application | `onetray webhooks (bypass)` on `onetray.app/hooks`: Bypass for everyone (webhook senders cannot sign in; the Worker checks each path itself) |
-| Access application | `onetray cli (bypass)` on `onetray.app/cli`: Bypass for everyone (an unattended terminal cannot sign in; the Worker checks each request's bearer token itself). Created by the owner, once: see "Command-line sign-ins" below |
+| Access application | `onetray cli (bypass)` on `onetray.app/cli`: Bypass for everyone (an unattended terminal cannot sign in; the Worker checks each request's access token itself). Created by the owner, once: see "Command-line sign-ins" below |
 | Rate limiting bindings | `CLI_LIMIT` (namespace `1001`: 120 requests a minute per client address on `/cli/*`) and `CLI_DEVICE_LIMIT` (namespace `1002`: 10 device-login starts a minute per address), declared in `wrangler.jsonc` and created by `wrangler deploy` |
 
 Infrastructure secrets, set once by whoever deploys (`wrangler secret list` shows names only).
@@ -104,7 +104,7 @@ Apply `migrations/0006_cli_sign_ins.sql` before deploying the code that uses it 
 To check the bypass after deploying, `curl -s -X POST https://onetray.app/cli/v1/device -H
 'content-type: application/json' -d '{"label":"bypass check"}'` must print JSON with a
 `user_code` (the code simply expires unused), and `curl -s https://onetray.app/cli/v1/whoami`
-must print `{"error":"sign in again: …"}` with HTTP 401, not an Access page.
+must print `{"error":"invalid_token",…}` with HTTP 401, not an Access page.
 
 ## Local development
 

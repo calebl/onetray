@@ -1,8 +1,12 @@
 /**
- * Command-line sign-ins: the device login (the shape of RFC 8628's device authorization grant) and the
- * tokens it issues. A terminal asks for a device code, the user approves its short code on /device while
- * signed in through Access, and the terminal collects one token. The token is the approving user's: it reads
- * only that user's stream, and it is refused once revoked or once that user's row is gone.
+ * Command-line sign-ins: the device login (the shape of RFC 8628's device authorization grant) and the tokens
+ * it issues, in the OAuth shape: a short-lived access token and a rotating refresh token (RFC 6749 §6).
+ *
+ * A terminal asks for a device code, the user approves its short code on /device while signed in through
+ * Access, and the terminal collects an access token (an hour) and a refresh token (30 days unused, renewed on
+ * each use). Every refresh consumes the refresh token and returns a new pair; using a consumed refresh token
+ * again is a replay, and revokes the whole sign-in. A sign-in is the approving user's: it reads only that
+ * user's stream, and every token of it is refused once it is revoked or that user's row is gone.
  * Only SHA-256 hashes of device codes and tokens reach D1, so a D1 export holds nothing that signs in.
  */
 import { isUserId } from "./users";
@@ -12,8 +16,13 @@ import { nowIso, randomToken } from "./util";
 export const DEVICE_CODE_TTL = 600;
 /** How often the terminal may poll for its token, in seconds. */
 export const DEVICE_POLL_INTERVAL = 5;
-/** Every token starts with this, so a leaked one is recognisable. */
+/** How long an access token lasts, in seconds. */
+export const ACCESS_TOKEN_TTL = 3600;
+/** How long a refresh token lasts unused, in seconds; each refresh issues a new one with the full lifetime. */
+export const REFRESH_TOKEN_TTL = 30 * 24 * 3600;
+/** Every access token starts with this, and every refresh token with REFRESH_PREFIX, so a leaked one is recognisable. */
 export const TOKEN_PREFIX = "ot_";
+export const REFRESH_PREFIX = "otr_";
 /** What a command-line sign-in may do in this version: read its user's stream and acknowledge it. */
 export const CLI_SCOPES = ["read"] as const;
 export type Scope = (typeof CLI_SCOPES)[number];
@@ -62,6 +71,11 @@ function newTokenId(): string {
   return `tok_${[...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+/** Forget every token hash past its expiry: an expired refresh token can no longer be replayed, only refused. */
+async function purgeExpired(db: D1Database, now: number): Promise<void> {
+  await db.prepare("DELETE FROM api_token_hashes WHERE expires_at <= ?").bind(nowIso(now)).run();
+}
+
 export interface DeviceStart {
   deviceCode: string;
   userCode: string;
@@ -72,6 +86,7 @@ export interface DeviceStart {
 /** Start a device login: a device code only the terminal holds, and a short user code to approve on /device. */
 export async function startDevice(db: D1Database, label: string, requestedFrom: string | null, now = Date.now()): Promise<DeviceStart> {
   await db.prepare("DELETE FROM device_codes WHERE expires_at <= ?").bind(nowIso(now)).run();
+  await purgeExpired(db, now);
   const deviceCode = randomToken(32);
   const deviceHash = await sha256Hex(deviceCode);
   for (let attempt = 0; ; attempt++) {
@@ -114,13 +129,60 @@ export async function decideDevice(db: D1Database, userId: string, userCode: str
   return res.meta.changes === 1;
 }
 
-export type DevicePoll =
-  | { status: "issued"; token: string; tokenId: string; userId: string; email: string; scopes: Scope[] }
-  | { status: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "invalid_grant" };
+/** An access and refresh token pair, as the terminal receives it once. */
+export interface Issued {
+  status: "issued";
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  refreshExpiresIn: number;
+  tokenId: string;
+  userId: string;
+  email: string;
+  scopes: string[];
+}
+
+interface Pair {
+  accessToken: string;
+  refreshToken: string;
+  accessHash: string;
+  refreshHash: string;
+}
+
+async function newPair(): Promise<Pair> {
+  const accessToken = `${TOKEN_PREFIX}${randomToken(32)}`;
+  const refreshToken = `${REFRESH_PREFIX}${randomToken(32)}`;
+  return { accessToken, refreshToken, accessHash: await sha256Hex(accessToken), refreshHash: await sha256Hex(refreshToken) };
+}
 
 /**
- * The terminal's poll for its token. Once approved, the token is made here, returned once, and the device
- * code is consumed in the same transaction, so two polls can never both collect it.
+ * The statements that store a pair's hashes for a live sign-in, each only when `guard` (an SQL condition that names
+ * no table alias, with `guardBinds`) holds, and renew the sign-in's refresh expiry. They run inside the caller's
+ * batch, so the pair lands only with what guards it.
+ */
+function storePair(db: D1Database, tokenId: string, pair: Pair, now: number, guard: string, guardBinds: unknown[]): D1PreparedStatement[] {
+  const at = nowIso(now);
+  const insert = (hash: string, kind: string, ttl: number) =>
+    db
+      .prepare(
+        `INSERT INTO api_token_hashes (hash, token_id, user_id, kind, created_at, expires_at)
+         SELECT ?, t.id, t.user_id, ?, ?, ? FROM api_tokens t WHERE t.id = ? AND t.revoked_at IS NULL AND ${guard}`,
+      )
+      .bind(hash, kind, at, nowIso(now + ttl * 1000), tokenId, ...guardBinds);
+  return [
+    insert(pair.accessHash, "access", ACCESS_TOKEN_TTL),
+    insert(pair.refreshHash, "refresh", REFRESH_TOKEN_TTL),
+    db
+      .prepare(`UPDATE api_tokens SET refresh_expires_at = ? WHERE id = ? AND revoked_at IS NULL AND ${guard}`)
+      .bind(nowIso(now + REFRESH_TOKEN_TTL * 1000), tokenId, ...guardBinds),
+  ];
+}
+
+export type DevicePoll = Issued | { status: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "invalid_grant" };
+
+/**
+ * The terminal's poll for its tokens. Once approved, the sign-in and its first token pair are made here, returned
+ * once, and the device code is consumed in the same transaction, so two polls can never both collect it.
  */
 export async function pollDevice(db: D1Database, deviceCode: string, now = Date.now()): Promise<DevicePoll> {
   if (!deviceCode) return { status: "invalid_grant" };
@@ -143,22 +205,81 @@ export async function pollDevice(db: D1Database, deviceCode: string, now = Date.
     const last = row.last_polled_at ? Date.parse(row.last_polled_at) : Number.NaN;
     return { status: now - last < DEVICE_POLL_INTERVAL * 1000 ? "slow_down" : "authorization_pending" };
   }
-  const token = `${TOKEN_PREFIX}${randomToken(32)}`;
+  const pair = await newPair();
   const tokenId = newTokenId();
   const at = nowIso(now);
   const res = await db.batch([
     db
       .prepare(
-        `INSERT INTO api_tokens (id, user_id, approved_by, label, scopes, token_hash, created_at)
+        `INSERT INTO api_tokens (id, user_id, approved_by, label, scopes, created_at, refresh_expires_at)
          SELECT ?, d.user_id, d.user_id, d.label, ?, ?, ? FROM device_codes d JOIN users u ON u.id = d.user_id
          WHERE d.device_hash = ? AND d.status = 'approved' AND d.expires_at > ?`,
       )
-      .bind(tokenId, CLI_SCOPES.join(" "), await sha256Hex(token), at, deviceHash, at),
+      .bind(tokenId, CLI_SCOPES.join(" "), at, nowIso(now + REFRESH_TOKEN_TTL * 1000), deviceHash, at),
+    ...storePair(db, tokenId, pair, now, "1", []),
     db.prepare("DELETE FROM device_codes WHERE device_hash = ?").bind(deviceHash),
   ]);
   if (res[0]?.meta.changes !== 1) return { status: "invalid_grant" }; // already collected, or the approving user is gone
   const user = await db.prepare("SELECT email FROM users WHERE id = ?").bind(row.user_id).first<{ email: string }>();
-  return { status: "issued", token, tokenId, userId: row.user_id, email: user?.email ?? "", scopes: [...CLI_SCOPES] };
+  return {
+    status: "issued",
+    ...pair,
+    expiresIn: ACCESS_TOKEN_TTL,
+    refreshExpiresIn: REFRESH_TOKEN_TTL,
+    tokenId,
+    userId: row.user_id,
+    email: user?.email ?? "",
+    scopes: [...CLI_SCOPES],
+  };
+}
+
+/**
+ * Exchange a refresh token for a new pair (RFC 6749 §6), consuming it. A refresh token used a second time is a
+ * replay: the whole sign-in is revoked, so whoever holds either copy must sign in again. An unknown, expired or
+ * revoked refresh token is refused without revoking anything.
+ */
+export async function refreshSignIn(db: D1Database, refreshToken: string, now = Date.now()): Promise<Issued | { status: "invalid_grant"; replay?: true }> {
+  if (!refreshToken.startsWith(REFRESH_PREFIX) || refreshToken.length > 200) return { status: "invalid_grant" };
+  const hash = await sha256Hex(refreshToken);
+  const row = await db
+    .prepare(
+      `SELECT h.token_id, h.expires_at, h.used_at, t.user_id, t.scopes, t.revoked_at, u.email
+       FROM api_token_hashes h JOIN api_tokens t ON t.id = h.token_id LEFT JOIN users u ON u.id = t.user_id
+       WHERE h.hash = ? AND h.kind = 'refresh'`,
+    )
+    .bind(hash)
+    .first<{ token_id: string; expires_at: string; used_at: string | null; user_id: string; scopes: string; revoked_at: string | null; email: string | null }>();
+  if (!row || row.revoked_at || !row.email || Date.parse(row.expires_at) <= now) return { status: "invalid_grant" };
+  if (row.used_at) {
+    await revokeSignIn(db, row.token_id, now);
+    return { status: "invalid_grant", replay: true };
+  }
+  const pair = await newPair();
+  const at = nowIso(now);
+  // Consume the old refresh token, naming its successor; the new pair is stored only by the batch that consumed it.
+  const won = "EXISTS (SELECT 1 FROM api_token_hashes w WHERE w.hash = ? AND w.replaced_by = ?)";
+  const res = await db.batch([
+    db
+      .prepare("UPDATE api_token_hashes SET used_at = ?, replaced_by = ? WHERE hash = ? AND kind = 'refresh' AND used_at IS NULL AND expires_at > ?")
+      .bind(at, pair.refreshHash, hash, at),
+    ...storePair(db, row.token_id, pair, now, won, [hash, pair.refreshHash]),
+    db.prepare("DELETE FROM api_token_hashes WHERE token_id = ? AND kind = 'access' AND expires_at <= ?").bind(row.token_id, at),
+  ]);
+  if (res[0]?.meta.changes !== 1) {
+    // Another request consumed it first: two uses of one refresh token, which is a replay.
+    await revokeSignIn(db, row.token_id, now);
+    return { status: "invalid_grant", replay: true };
+  }
+  return {
+    status: "issued",
+    ...pair,
+    expiresIn: ACCESS_TOKEN_TTL,
+    refreshExpiresIn: REFRESH_TOKEN_TTL,
+    tokenId: row.token_id,
+    userId: row.user_id,
+    email: row.email,
+    scopes: row.scopes.split(" ").filter(Boolean),
+  };
 }
 
 export interface TokenPrincipal {
@@ -168,22 +289,26 @@ export interface TokenPrincipal {
   label: string;
   scopes: string[];
   createdAt: string;
+  expiresAt: string;
 }
 
 /**
- * Whose a bearer token is: its live `api_tokens` row and that row's user. Null for anything else: an unknown,
- * revoked or malformed token, or a token whose user is gone. Records the use at most once a minute.
+ * Whose an access token is: its sign-in and that sign-in's user. `expired` for a known access token past its hour;
+ * null for anything else: an unknown, malformed or refresh token, a revoked sign-in, or a user who is gone.
+ * Records the sign-in's use at most once a minute.
  */
-export async function tokenPrincipal(db: D1Database, token: string, now = Date.now()): Promise<TokenPrincipal | null> {
+export async function tokenPrincipal(db: D1Database, token: string, now = Date.now()): Promise<TokenPrincipal | "expired" | null> {
   if (!token.startsWith(TOKEN_PREFIX) || token.length > 200) return null;
   const row = await db
     .prepare(
-      `SELECT t.id, t.user_id, t.label, t.scopes, t.created_at, t.last_used_at, u.email FROM api_tokens t JOIN users u ON u.id = t.user_id
-       WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
+      `SELECT h.expires_at, t.id, t.user_id, t.label, t.scopes, t.created_at, t.last_used_at, u.email
+       FROM api_token_hashes h JOIN api_tokens t ON t.id = h.token_id JOIN users u ON u.id = t.user_id
+       WHERE h.hash = ? AND h.kind = 'access' AND t.revoked_at IS NULL`,
     )
     .bind(await sha256Hex(token))
-    .first<{ id: string; user_id: string; label: string; scopes: string; created_at: string; last_used_at: string | null; email: string }>();
+    .first<{ expires_at: string; id: string; user_id: string; label: string; scopes: string; created_at: string; last_used_at: string | null; email: string }>();
   if (!row || !isUserId(row.user_id)) return null;
+  if (Date.parse(row.expires_at) <= now) return "expired";
   const lastUsed = row.last_used_at ? Date.parse(row.last_used_at) : Number.NaN;
   if (!(now - lastUsed < LAST_USED_EVERY_MS)) {
     await db
@@ -198,6 +323,7 @@ export async function tokenPrincipal(db: D1Database, token: string, now = Date.n
     label: row.label,
     scopes: row.scopes.split(" ").filter(Boolean),
     createdAt: row.created_at,
+    expiresAt: row.expires_at,
   };
 }
 
@@ -207,22 +333,37 @@ export interface TokenRow {
   scopes: string;
   created_at: string;
   last_used_at: string | null;
+  refresh_expires_at: string;
 }
 
-/** This user's live command-line sign-ins, newest first. */
-export async function listTokens(db: D1Database, userId: string): Promise<TokenRow[]> {
+/** This user's live command-line sign-ins, newest first: not revoked, and not expired unused. */
+export async function listTokens(db: D1Database, userId: string, now = Date.now()): Promise<TokenRow[]> {
   const r = await db
-    .prepare("SELECT id, label, scopes, created_at, last_used_at FROM api_tokens WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC, id")
-    .bind(userId)
+    .prepare(
+      `SELECT id, label, scopes, created_at, last_used_at, refresh_expires_at FROM api_tokens
+       WHERE user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ? ORDER BY created_at DESC, id`,
+    )
+    .bind(userId, nowIso(now))
     .all<TokenRow>();
   return r.results;
 }
 
-/** Revoke one of this user's sign-ins. True when it was live; another user's token id changes nothing. */
+/** End a sign-in, whoever's it is: it is marked revoked and every token hash it holds is forgotten. */
+async function revokeSignIn(db: D1Database, tokenId: string, now: number): Promise<void> {
+  await db.batch([
+    db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(nowIso(now), tokenId),
+    db.prepare("DELETE FROM api_token_hashes WHERE token_id = ?").bind(tokenId),
+  ]);
+}
+
+/**
+ * Revoke one of this user's sign-ins: its access and refresh tokens are all refused from their next use.
+ * True when it was live; another user's sign-in id changes nothing.
+ */
 export async function revokeToken(db: D1Database, userId: string, tokenId: string, now = Date.now()): Promise<boolean> {
-  const res = await db
-    .prepare("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
-    .bind(nowIso(now), tokenId, userId)
-    .run();
-  return res.meta.changes === 1;
+  const res = await db.batch([
+    db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL").bind(nowIso(now), tokenId, userId),
+    db.prepare("DELETE FROM api_token_hashes WHERE token_id = ? AND user_id = ?").bind(tokenId, userId),
+  ]);
+  return res[0]?.meta.changes === 1;
 }
