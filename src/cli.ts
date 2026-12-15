@@ -31,6 +31,7 @@ import {
 import { json } from "./util";
 
 const RETRY_AFTER = { "retry-after": "60" };
+const JSON_BODY_MAX = 1024;
 
 function clientAddress(request: Request): string {
   return request.headers.get("cf-connecting-ip") ?? "unknown";
@@ -38,7 +39,27 @@ function clientAddress(request: Request): string {
 
 async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   if (!(request.headers.get("content-type") ?? "").includes("application/json")) throw new VerbError("content-type must be application/json", 415);
-  const text = await request.text();
+  const reader = request.body?.getReader();
+  if (!reader) return {};
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > JSON_BODY_MAX) {
+      await reader.cancel();
+      throw new VerbError(`body must be at most ${JSON_BODY_MAX} bytes`, 413);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const text = new TextDecoder().decode(bytes);
   if (!text) return {};
   try {
     const v = JSON.parse(text);

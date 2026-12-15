@@ -266,7 +266,14 @@ export async function refreshSignIn(db: D1Database, refreshToken: string, now = 
     purgeExpired(db, now),
   ]);
   if (res[0]?.meta.changes !== 1) {
-    // Another request consumed it first: two uses of one refresh token, which is a replay.
+    const replay = await db
+      .prepare(
+        `SELECT 1 FROM api_token_hashes h JOIN api_tokens t ON t.id = h.token_id
+         WHERE h.hash = ? AND h.kind = 'refresh' AND h.used_at IS NOT NULL AND h.expires_at > ? AND t.revoked_at IS NULL`,
+      )
+      .bind(hash, at)
+      .first();
+    if (!replay) return { status: "invalid_grant" };
     await revokeSignIn(db, row.token_id, now);
     return { status: "invalid_grant", replay: true };
   }

@@ -412,6 +412,27 @@ describe("refresh", () => {
     expect(row!.revoked_at).toBeTruthy();
   });
 
+  it("does not call a refresh hash that disappears before consumption a replay", async () => {
+    const a = await signIn(A);
+    await env.DB.prepare("DROP TRIGGER IF EXISTS test_disappear_refresh").run();
+    await env.DB
+      .prepare(
+        `CREATE TRIGGER test_disappear_refresh BEFORE UPDATE OF used_at ON api_token_hashes
+         WHEN OLD.kind = 'refresh' AND OLD.used_at IS NULL
+         BEGIN DELETE FROM api_token_hashes WHERE hash = OLD.hash; END`,
+      )
+      .run();
+    try {
+      const result = await refresh(a.refresh);
+      expect(result.status).toBe(400);
+      expect(result.body).toEqual({ error: "invalid_grant", error_description: "the refresh token is unknown, expired or revoked; sign in again" });
+      expect((await env.DB.prepare("SELECT revoked_at FROM api_tokens WHERE id = ?").bind(a.tokenId).first<{ revoked_at: string | null }>())!.revoked_at).toBeNull();
+      expect((await terminal("/cli/v1/whoami", { token: a.token })).status).toBe(200);
+    } finally {
+      await env.DB.prepare("DROP TRIGGER IF EXISTS test_disappear_refresh").run();
+    }
+  });
+
   it("refuses an unknown, expired or wrong-kind refresh token, and an unsupported grant", async () => {
     const a = await signIn(A);
     expect((await refresh(`otr_${"A".repeat(43)}`)).body).toMatchObject({ error: "invalid_grant" });
@@ -625,6 +646,24 @@ describe("acknowledgements", () => {
       expect((await post("/cli/v1/ack", body, { token: a.token })).status, JSON.stringify(body)).toBe(400);
     }
     expect((await terminal("/cli/v1/ack", { method: "POST", token: a.token, body: "consumer=main", headers: { "content-type": "text/plain" } })).status).toBe(415);
+  });
+});
+
+describe("request bodies", () => {
+  it("rejects oversized JSON before any CLI action parses it", async () => {
+    const a = await signIn(A);
+    const body = JSON.stringify({ label: "x".repeat(2048) });
+    for (const [path, token] of [
+      ["/cli/v1/device", undefined],
+      ["/cli/v1/device/token", undefined],
+      ["/cli/v1/token", undefined],
+      ["/cli/v1/ack", a.token],
+    ] as const) {
+      const response = await terminal(path, { method: "POST", body, token });
+      expect(response.status, path).toBe(413);
+      expect(await response.json(), path).toEqual({ error: "body must be at most 1024 bytes" });
+    }
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM device_codes").first<{ n: number }>())!.n).toBe(0);
   });
 });
 
