@@ -473,6 +473,20 @@ describe("acknowledgements", () => {
     expect(bWho.consumers).toEqual([]);
   });
 
+  it("keeps at most 20 consumers when new names acknowledge concurrently", async () => {
+    const a = await signIn(A);
+    for (let i = 0; i < 19; i++) expect((await post("/cli/v1/ack", { consumer: `consumer-${i}`, through: 0 }, { token: a.token })).status).toBe(200);
+
+    const competing = await Promise.all([
+      post("/cli/v1/ack", { consumer: "consumer-a", through: 0 }, { token: a.token }),
+      post("/cli/v1/ack", { consumer: "consumer-b", through: 0 }, { token: a.token }),
+    ]);
+    expect(competing.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM consumers WHERE user_id = ?").bind(A.userId).first<{ n: number }>())!.n).toBe(20);
+    expect((await post("/cli/v1/ack", { consumer: "consumer-0", through: 0 }, { token: a.token })).status).toBe(200);
+    expect((await post("/cli/v1/ack", { consumer: "consumer-extra", through: 0 }, { token: a.token })).status).toBe(409);
+  });
+
   it("refuses a bad consumer, a bad cursor, or a cursor past the head", async () => {
     const a = await signIn(A);
     await store(A, item("one"));

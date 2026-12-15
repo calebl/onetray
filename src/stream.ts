@@ -100,20 +100,19 @@ export async function ack(db: D1Database, userId: string, name: string, through:
   if (!CONSUMER_NAME.test(name)) throw new VerbError("consumer must be 1 to 64 letters, digits, dots, dashes or underscores");
   if (!Number.isSafeInteger(through) || through < 0) throw new VerbError("through must be a non-negative integer");
   if (through > (await streamHead(db, userId))) throw new VerbError("through is beyond this stream's newest event");
-  const known = await db.prepare("SELECT 1 FROM consumers WHERE user_id = ? AND name = ?").bind(userId, name).first();
-  if (!known) {
-    const n = await db.prepare("SELECT COUNT(*) AS n FROM consumers WHERE user_id = ?").bind(userId).first<{ n: number }>();
-    if ((n?.n ?? 0) >= MAX_CONSUMERS) throw new VerbError(`at most ${MAX_CONSUMERS} consumers per user`, 409);
-  }
   const row = await db
     .prepare(
-      `INSERT INTO consumers (user_id, name, acked_through, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO consumers (user_id, name, acked_through, created_at, last_seen_at)
+       SELECT ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM consumers WHERE user_id = ? AND name = ?)
+          OR (SELECT COUNT(*) FROM consumers WHERE user_id = ?) < ?
        ON CONFLICT (user_id, name) DO UPDATE SET acked_through = MAX(consumers.acked_through, excluded.acked_through), last_seen_at = excluded.last_seen_at
        RETURNING name, acked_through, last_seen_at`,
     )
-    .bind(userId, name, through, now, now)
+    .bind(userId, name, through, now, now, userId, name, userId, MAX_CONSUMERS)
     .first<Consumer>();
-  return row!;
+  if (!row) throw new VerbError(`at most ${MAX_CONSUMERS} consumers per user`, 409);
+  return row;
 }
 
 export interface ConsumerStatus extends Consumer {
