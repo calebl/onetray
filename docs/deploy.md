@@ -8,7 +8,7 @@ onetray runs as one Cloudflare Worker named `onetray` on the `onetray.app` custo
 | --- | --- |
 | Worker | `onetray`, custom domain `onetray.app`, cron `*/5 * * * *` |
 | D1 | `onetray` (id in `wrangler.jsonc`), schema from `migrations/` |
-| Durable Object | `AccountPoller` (SQLite-backed), one per connected sign-in |
+| Durable Object | `AccountPoller` (SQLite-backed), one per connected sign-in, Basecamp or GitHub |
 | Access application | `onetray` on `onetray.app`: allow only the owner's email; session 168 hours |
 | Access application | `onetray webhooks (bypass)` on `onetray.app/hooks`: Bypass for everyone (webhook senders cannot sign in; the Worker checks each path itself) |
 | Access application | `onetray cli (bypass)` on `onetray.app/cli`: Bypass for everyone (an unattended terminal cannot sign in; the Worker checks each request's access token itself). Created by the owner, once: see "Command-line sign-ins" below |
@@ -26,15 +26,15 @@ The owner never sets these:
 Unset, the Worker fails closed: without `OWNER_EMAIL` or `ACCESS_AUD` every signed-in path
 answers 403.
 
-If `TOKEN_KEY` is lost, set a new key, then remove the Basecamp app rows that the new key cannot
-open before using the Accounts page again:
+If `TOKEN_KEY` is lost, set a new key, then remove the Basecamp and GitHub app rows that the new
+key cannot open before using the Accounts page again:
 
 ```sh
 CLOUDFLARE_API_TOKEN="..." npx wrangler d1 execute onetray --remote \
-  --command "DELETE FROM settings WHERE user_id = 'owner' AND key IN ('basecamp.client_id', 'basecamp.client_secret')"
+  --command "DELETE FROM settings WHERE user_id = 'owner' AND key IN ('basecamp.client_id', 'basecamp.client_secret', 'github.client_id', 'github.client_secret')"
 ```
 
-The owner can then re-enter the Basecamp app on Accounts and sign in again. Existing items and
+The owner can then re-enter each app on Accounts and sign in again. Existing items and
 ledger history remain in D1.
 
 Platform OAuth apps and agent seats are **not** Worker secrets: the owner enters them on the
@@ -81,6 +81,28 @@ Then open <https://onetray.app/accounts>, paste the client ID and secret into "B
 and choose "Connect Basecamp", signing in to Basecamp as yourself (never as an agent's seat).
 Keeping a copy of the client secret in the 1Password "Mate" vault is optional.
 
+## The GitHub OAuth App (owner, once)
+
+GitHub's notifications API accepts only an OAuth App user token or a classic personal access
+token (a GitHub App cannot read notifications), so onetray uses an OAuth App the owner registers.
+Register it at <https://github.com/settings/applications/new> (Settings, Developer settings,
+OAuth Apps) while signed in to GitHub as yourself:
+
+- Application name: `onetray`
+- Homepage URL: `https://onetray.app`
+- Authorization callback URL: `https://onetray.app/oauth/github/callback`
+- Enable Device Flow: off
+
+Generate a client secret, then open <https://onetray.app/accounts>, paste the client ID and
+secret into "GitHub", save, and choose "Connect GitHub". Approve as yourself: onetray asks for
+the `notifications` and `user:email` scopes only, and the GitHub account must have the email you
+sign in to onetray with as a verified email. onetray never writes to GitHub. To revoke it later,
+disconnect the account in onetray and revoke onetray at
+<https://github.com/settings/applications>.
+
+No migration and no new Cloudflare resource is needed for GitHub: it uses the existing `settings`
+table and the existing `AccountPoller` Durable Object.
+
 ## Command-line sign-ins (owner, once)
 
 The onetray command-line tool signs in with a device login approved on `/device` (see
@@ -126,5 +148,7 @@ an hourly identity-check poll, and each budget-bounded wake-webhook registration
 the 50-subrequest limit; the screen continues only while calls make progress, and polling covers
 projects that remain without a wake webhook.
 Each poll budgets at most 40 Basecamp requests. Workers Paid is the lever for raising that
-account limit later. Free also allows 10 ms of CPU per invocation, which a large
+account limit later. A GitHub poll makes one request when nothing changed (a 304), and budgets at
+most five requests: five notification pages normally, or the hourly identity check and four pages.
+It runs no sooner than GitHub's `X-Poll-Interval`. Free also allows 10 ms of CPU per invocation, which a large
 `/my/readings.json` could exceed; Workers Paid ($5 a month) lifts it to 30 seconds.

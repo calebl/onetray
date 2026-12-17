@@ -3,7 +3,16 @@
  * nothing were connected; the connected account's own card carries Sign in again and Disconnect.
  */
 import { describe, expect, it } from "vitest";
-import { basecampConnectState, canClearImportedHistory, cliTokenLine, consumerLine, liveBasecamp } from "../public/accounts-view.js";
+import {
+  basecampConnectState,
+  canClearImportedHistory,
+  cliTokenLine,
+  connectState,
+  consumerLine,
+  hasWakeWebhooks,
+  liveAccounts,
+  liveBasecamp,
+} from "../public/accounts-view.js";
 
 const configured = { basecamp: { configured: true } };
 const account = (status: string, source = "basecamp") => ({ id: `owner~${source}-1`, source, status, label: "Honcho Design" });
@@ -27,14 +36,33 @@ describe("the Basecamp connect action", () => {
     expect(basecampConnectState(configured, [account("ok", "github")])).toBe("connect");
   });
 
-  it("offers imported-history clearing only while Basecamp is connected and polling", () => {
+  it("offers imported-history clearing only while the account is connected and polling", () => {
     const polling = { ...account("ok"), poller: { connected: true, halted: null } };
     expect(canClearImportedHistory(polling)).toBe(true);
     expect(canClearImportedHistory({ ...polling, status: "error" })).toBe(true);
     expect(canClearImportedHistory({ ...polling, status: "reauth", poller: { connected: true, halted: "sign in again" } })).toBe(false);
     expect(canClearImportedHistory({ ...polling, poller: { connected: false, halted: null } })).toBe(false);
     expect(canClearImportedHistory({ ...polling, status: "disconnected" })).toBe(false);
-    expect(canClearImportedHistory({ ...polling, source: "github" })).toBe(false);
+    expect(canClearImportedHistory({ ...polling, source: "github" })).toBe(true);
+    expect(canClearImportedHistory({ ...polling, source: "slack" })).toBe(false);
+  });
+});
+
+describe("the GitHub card", () => {
+  const github = { basecamp: { configured: true }, github: { configured: true } };
+
+  it("has its own connect action, independent of Basecamp's", () => {
+    expect(connectState({ basecamp: { configured: true } }, [], "github")).toBe("setup");
+    expect(connectState(github, [account("ok")], "github")).toBe("connect");
+    expect(connectState(github, [account("ok", "github")], "github")).toBe("connected");
+    expect(connectState(github, [account("ok", "github")], "basecamp")).toBe("connect");
+    expect(liveAccounts([account("ok", "github"), account("disconnected", "github"), account("ok")], "github")).toHaveLength(1);
+  });
+
+  it("offers wake webhooks only on Basecamp accounts", () => {
+    expect(hasWakeWebhooks(account("ok"))).toBe(true);
+    expect(hasWakeWebhooks(account("ok", "github"))).toBe(false);
+    expect(hasWakeWebhooks(account("disconnected"))).toBe(false);
   });
 });
 

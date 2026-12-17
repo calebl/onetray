@@ -7,8 +7,8 @@ trays, no trays for agents, and no delegation. The current deployment admits onl
 acts where the notification lives: each item links back to its source, and the owner marks it done
 on return.
 
-This document is the contract the code keeps. Phase 1 implements it for Basecamp; later
-sources (GitHub, Gmail, Slack) fill the same item, ledger and identity contracts.
+This document is the contract the code keeps. Basecamp and GitHub implement it; later
+sources (Gmail, Slack) fill the same item, ledger and identity contracts.
 
 ## The hard line
 
@@ -16,7 +16,8 @@ onetray holds only grants each user made with their own account on each platform
 a company-level token, and it never reads or posts for anyone else.
 
 - Every read first checks that the grant still resolves to that user's Access email and the
-  Basecamp people recorded at sign-in (the identity check below). A grant that resolves to anyone
+  identity recorded at sign-in: the Basecamp people, or the GitHub user id (the identity check
+  below). A grant that resolves to anyone
   else makes that account do nothing: no read, no item, no write, and a "sign in again" status on
   the Accounts page.
 - An agent's seat (an email that user lists under "Agent seats" on the Accounts page, such as
@@ -34,16 +35,18 @@ secret, an environment variable or a deploy:
 
 1. The only step outside onetray is one the platform makes unavoidable: registering an OAuth app
    with the platform. For Basecamp that is <https://launchpad.37signals.com/integrations> with the
-   redirect URI `https://onetray.app/oauth/basecamp/callback` (the Accounts page shows it).
-2. On the Accounts page the owner pastes the app's client ID and secret (stored in D1's
+   redirect URI `https://onetray.app/oauth/basecamp/callback`; for GitHub it is an OAuth App at
+   <https://github.com/settings/applications/new> with the authorization callback URL
+   `https://onetray.app/oauth/github/callback` (the Accounts page shows each).
+2. On the Accounts page the owner pastes each app's client ID and secret (stored in D1's
    `settings`, the secret sealed), and optionally the agent seats' emails.
-3. "Connect Basecamp" runs the OAuth sign-in. Until step 2 is done the button is disabled and
-   `/oauth/basecamp/start` answers 409. Once a Basecamp sign-in is connected, the Basecamp card
-   names it instead of offering Connect; the account's own card offers "Sign in again" and
-   "Disconnect", and a disconnected account offers "Connect again".
+3. "Connect Basecamp" or "Connect GitHub" runs that platform's OAuth sign-in. Until step 2 is
+   done for it the button is disabled and `/oauth/<source>/start` answers 409. Once a sign-in is
+   connected, that platform's card names it instead of offering Connect; the account's own card
+   offers "Sign in again" and "Disconnect", and a disconnected account offers "Connect again".
 
 The Worker's own infrastructure secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY`) are set once at
-deploy by whoever deploys; the owner never touches them. The Basecamp app is first-time setup:
+deploy by whoever deploys; the owner never touches them. Each platform's app is first-time setup:
 once saved, the app cannot be replaced from onetray.
 
 **User scoping in this version.** A request's verified Access email must resolve to a `users` row;
@@ -54,27 +57,28 @@ account id; cron sweeps every user's accounts and deferred items. The deployed A
 admits only the owner, and there is no UI to add or remove users, so this stage admits nobody new.
 
 - In phase 1 onetray writes nothing to Basecamp, with one exception the owner must ask for
-  explicitly: registering per-project wake webhooks (see "Webhooks").
+  explicitly: registering per-project wake webhooks (see "Webhooks"). It writes nothing to
+  GitHub at all.
 
 ## Items
 
 An item is one notification that reached one of the owner's own seats, one fetched new comment
-or chat line a notification pointed at, or a visible handoff when a thread exceeds the read cap.
-Every item carries:
+or chat line a notification pointed at, one unread GitHub thread activity, or a visible handoff
+when a thread or a read exceeds its cap. Every item carries:
 
 | Field | Meaning |
 | --- | --- |
-| `source` | `basecamp` (later `github`, `gmail`, `slack`): shown as a mark on the row |
-| `account_id`, `account_label` | the user-scoped connected sign-in (`<user_id>~<source>-<identity id>`), and the account it arrived on (a Basecamp account name) |
+| `source` | `basecamp` or `github` (later `gmail`, `slack`): shown as a mark on the row |
+| `account_id`, `account_label` | the user-scoped connected sign-in (`<user_id>~<source>-<identity id>`), and the account it arrived on (a Basecamp account name, or the GitHub login) |
 | `kind`, `kind_label` | what happened, in words: `mention` "mentioned you", `comment` "commented", `chat` "wrote in chat", `ping` "wrote in a Ping", `assignment` "assigned you", `completion` "completed", `checkin` "asked you (check-in)", and the notification kinds below |
 | `author_*` | who: id, name, email, and `author_role`: `agent` (a listed agent seat), `client` (the source says they are outside the team), `team`, or `unknown` |
-| `title`, `text`, `text_is_excerpt` | one line and text rendered as text, never HTML; comments and chat lines carry full text, while notification-level items carry Basecamp's excerpt and set `text_is_excerpt` |
+| `title`, `text`, `text_is_excerpt` | one line and text rendered as text, never HTML; comments and chat lines carry full text, while notification-level items (every GitHub item) carry an excerpt and set `text_is_excerpt` |
 | `url` | the deep link back to where it lives |
-| `container_id`, `container_name` | the project (later a repo, a channel, a mail label) |
+| `container_id`, `container_name` | the project, or the GitHub repository's `owner/repo` (later a channel, a mail label) |
 | `thread_key` | `<source>:<account>:<container>:<thread>`; used by "mute this thread" and by grouping |
 | `created_at` | the source's time; the list is ordered by it, oldest first, never by arrival |
 | `received_at` | when onetray stored it |
-| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<activity stamp>` |
+| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<activity stamp>` for Basecamp; `thread:<thread id>:<updated_at>` (or `overflow:<updated_at>:<thread id>` for the read-cap handoff) for GitHub |
 | `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
 | `user_id` | the immutable owner of the row (`owner` for the current deployed owner); admitting another user needs a `users` row and Access policy, not a migration |
 
@@ -124,12 +128,12 @@ machine (see "Command-line sign-ins").
 | Source | Sign-in | Identity check on every read |
 | --- | --- | --- |
 | Basecamp (phase 1) | OAuth 2 at Launchpad; its identity email must equal the signed-in user's Access email | The user row and stored identity email are checked before every read and refresh; `GET /my/profile.json` per Basecamp account must return the person id recorded at sign-in; Launchpad's `GET /authorization.json` identity id and email are checked at sign-in, after every token refresh and hourly |
-| GitHub (later) | OAuth App user token (only an OAuth App or classic PAT can read notifications) | `GET /user` login |
+| GitHub | OAuth App user token (only an OAuth App or classic PAT can read notifications) with exactly the `notifications` and `user:email` scopes; one of the GitHub account's verified emails (`GET /user/emails`) must equal the signed-in user's Access email, and the GitHub user id is pinned | The user row and the stored identity email are checked before every read; `GET /user` must return the pinned user id, checked at sign-in and hourly. The token does not expire, so there is no refresh: a 401 halts the account |
 | Gmail (later) | Personal-mode OAuth client | `users.getProfile` `emailAddress` |
 | Slack (later) | user token (`authed_user`) per workspace | `auth.test` user id equals `authed_user.id` |
 
 A mismatch halts the account (status `reauth`): it reads nothing until the owner signs in again.
-A refused access token (401) is refreshed once. Basecamp's `invalid_grant` response halts the
+A refused Basecamp access token (401) is refreshed once. Basecamp's `invalid_grant` response halts the
 account for sign-in again; network, rate-limit and server failures keep the account retrying.
 If two Basecamp sign-ins for the same identity finish at the same moment, the last committed
 attempt owns both the poller grant and the Accounts row.
@@ -216,6 +220,64 @@ registration click. Disconnecting and connecting again clears that cache; the ow
 registration again. A delivery to the hook path only wakes the account's poller (at most one read
 per 5 seconds); the payload is never read. Any other path answers 404. A missed or stale webhook
 costs latency, never an item, because polling remains the source of truth.
+
+## The GitHub source
+
+GitHub's notification inbox is a per-user unread list, so the GitHub source mirrors it read-only.
+
+**Sign-in.** The owner's own GitHub OAuth App (entered on Accounts) asks for exactly the
+`notifications` and `user:email` scopes, nothing more: a grant with any other set of scopes is
+refused and nothing is stored. One of the GitHub account's verified emails must be the signed-in
+user's Access email; the GitHub user id is then pinned, the account id is
+`<user_id>~github-<user id>`, and the account is labelled with the login. Comment authors and
+bodies (which need the `repo` scope in private repositories) are not read.
+
+**One read**, as the owner: `GET /notifications` with `all=false`, which lists only unread
+threads, newest activity first, 50 to a page.
+
+- **Unread only, as GitHub shows them.** Every unread notification is listed, whatever its
+  reason (use Mute for noise). Read notifications are never listed.
+- **One item per unread thread activity**, keyed `thread:<thread id>:<updated_at>`. A thread
+  that gets new activity, including one the owner read on GitHub and that turned unread again, is
+  a new item; a replayed list adds nothing.
+- **Kind** comes from the notification's `reason`: `mention` "mentioned you", `team_mention`
+  "mentioned your team", `review_requested` "requested your review", `assign` "assigned you",
+  `author`, `comment`, `state_change`, `manual` and `subscribed` (activity on a thread you opened,
+  commented on, changed, subscribed to or watch), `ci_activity`, `invitation`,
+  `security_alert` and the rest; an unknown reason is `notification` "notified you".
+- **Text** is the subject's title with its type and reason, marked as an excerpt. The author is
+  not known from the notification, so "mute this sender" is not offered for GitHub items.
+- **Link.** GitHub gives no web URL, so onetray builds one from `subject.url`:
+  `api.github.com/repos/o/r/pulls/12` opens `github.com/o/r/pull/12`, `issues/12` opens
+  `issues/12` and `commits/<sha>` opens `commit/<sha>`; when `latest_comment_url` names a
+  comment on that issue or pull request, the link jumps to it. A subject with no such URL opens the
+  repository's discussions, actions, security or releases page, and with no repository GitHub's
+  inbox. Links never leave github.com.
+- **Container** is the repository's `owner/repo`; the **thread key** is
+  `github:<login>:<owner/repo>:<thread id>`, with the login recorded at sign-in.
+- **Polling.** The first page is sent with both saved validators, `If-Modified-Since`
+  (`Last-Modified`) and `If-None-Match` (`ETag`). An unchanged inbox can answer 304, reads nothing
+  more and does not count against GitHub's rate limit.
+  A read waits at least `X-Poll-Interval` seconds after the last one, and never less than 30
+  seconds; "Read now", a wake-up or the cron's repair that comes sooner makes no request and only
+  re-arms the alarm. GitHub has no webhook for notifications, so polling is the only path.
+- **Read cap.** The first sync lists at most the newest 100 unread threads: past that, a visible
+  “More unread on GitHub” handoff links to GitHub's inbox, and threads older than the handoff are
+  never listed later. Later changed polls read every activity at or after the saved `updated_at`;
+  replaying that whole second prevents thread ids from being mistaken for activity order, and item
+  keys deduplicate what was already stored. A small steady-state change takes one request; a larger
+  burst follows pages within the read's request budget, persists its timestamp boundary, and resumes
+  the same snapshot on later polls until every newer thread has arrived.
+- **Snapshot boundary.** Like Basecamp, activity the owner reads on GitHub before onetray polls is
+  never listed, and an item already in the tray stays open when its thread is read on GitHub.
+- **Clear imported history** works as it does for Basecamp: it moves the sign-in's Open items to
+  Processed and resets its cursor, so the next read lists what is unread now (still no sooner than
+  GitHub's poll interval).
+- **Failures.** A 401 halts the account for sign-in again. A rate limit (429, or 403 with no
+  requests left) waits for `Retry-After` or the limit's reset; other failures retry after a minute.
+  A failed read changes no cursor.
+- **No writes.** onetray never marks a thread read or done, never subscribes or unsubscribes, and
+  never calls anything but `GET` on `api.github.com` with the owner's token.
 
 ## Command-line sign-ins
 
@@ -330,7 +392,8 @@ D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
   `identities` (the owner's map of one human across sources), `groups`, and `items.group_id`.
 - `oauth_states`: one row per sign-in started, consumable only by the same user within 10 minutes.
 - `settings` (`migrations/0002_settings.sql`): what each user enters on the Accounts page:
-  `basecamp.client_id`, `basecamp.client_secret` (sealed, `sealed = 1`) and `agent_emails`.
+  `basecamp.client_id`, `basecamp.client_secret`, `github.client_id`, `github.client_secret`
+  (secrets sealed, `sealed = 1`) and `agent_emails`. The GitHub source needed no migration.
 - `migrations/0003_row_ownership.sql` adds and backfills `user_id` on the deployed grouping rows
   (`links`, `mail_ids`, `people`); `0004_scope_account_ids.sql` preserves existing rows while
   changing account ids to the user-scoped form and marks those accounts for sign-in again. Because
@@ -350,10 +413,13 @@ D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
   transaction), so the stream leaves those arrivals out.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
-grant, the seats (each Basecamp account with that user's person id there), the notification cursors
+grant; for Basecamp, the seats (each Basecamp account with that user's person id there), the notification cursors
 and thread cursors per seat, the round-robin seat resume point, and each project's registered
-webhook id or polling-only classification. If the account's user row is removed, the poller halts
-before refreshing or reading again.
+webhook id or polling-only classification; for GitHub, the login and user id recorded at sign-in,
+the last `Last-Modified` and `ETag`, the newest activity timestamp read, the first-sync handoff
+boundary, any unfinished paged catch-up boundary, and the earliest time the next read may call GitHub. One `AccountPoller` class serves every source: it picks the source's
+driver (grant refresh, identity check, read, limits) from the account id. If the account's user row
+is removed, the poller halts before refreshing or reading again.
 
 ## Hosting
 
@@ -369,8 +435,8 @@ Cloudflare Access protects the site; the Worker also verifies the Access JWT its
 against the team's keys, issuer, audience, expiry) and requires its email to belong to a row in
 `users`; the owner's row is created from `OWNER_EMAIL` the first time it signs in, and no email is
 ever rewritten. With `ACCESS_AUD` or `OWNER_EMAIL` unset, every signed-in path answers 403.
-`/hooks/*` must bypass Access (Basecamp cannot sign in) and is checked by its random path
-segment. `/cli/*` must bypass Access too (an unattended terminal cannot complete an Access login)
+`/hooks/basecamp/*` must bypass Access (Basecamp cannot sign in) and is checked by its random path
+segment; GitHub accounts have no hook secret or wake route. `/cli/*` must bypass Access too (an unattended terminal cannot complete an Access login)
 and is checked by bearer token and rate limited per client address; `/device` stays behind
 Access. Writes to `/api/*` must be JSON and same-origin.
 

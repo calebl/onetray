@@ -908,6 +908,7 @@ describe("the tray API", () => {
       owner_email: true,
       token_key: true,
       basecamp_app: true,
+      github_app: false,
       agent_emails: 1,
     });
     expect(text).not.toContain(CLIENT_SECRET);
@@ -944,8 +945,10 @@ describe("in-app setup", () => {
     const settings = (await (await call("/api/settings")).json()) as Record<string, any>;
     expect(settings).toEqual({
       basecamp: { configured: true, client_id: CLIENT_ID, updated_at: expect.any(String) },
+      github: { configured: false, client_id: null, updated_at: null },
       agent_emails: ["agent@example.com"],
       basecamp_redirect_uri: "https://onetray.app/oauth/basecamp/callback",
+      github_redirect_uri: "https://onetray.app/oauth/github/callback",
     });
     expect(JSON.stringify(settings)).not.toContain(CLIENT_SECRET);
     const rows = await env.DB.prepare("SELECT key, value, sealed FROM settings ORDER BY key").all<{ key: string; value: string; sealed: number }>();

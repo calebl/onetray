@@ -20,32 +20,56 @@ async function get(db: D1Database, userId: string, keys: string[]): Promise<Map<
   return new Map(r.results.map((row) => [row.key, row]));
 }
 
-/** The Basecamp OAuth app this user registered, or null until they have entered it. */
-export async function basecampApp(env: Env, userId: string): Promise<OAuthApp | null> {
-  const rows = await get(env.DB, userId, ["basecamp.client_id", "basecamp.client_secret"]);
-  const id = rows.get("basecamp.client_id");
-  const secret = rows.get("basecamp.client_secret");
+/** The platforms whose OAuth app the user enters on the Accounts page, with where each app's values come from. */
+export const APP_SOURCES = {
+  basecamp: { name: "Basecamp", from: "launchpad.37signals.com" },
+  github: { name: "GitHub", from: "github.com/settings/developers" },
+} as const;
+
+export type AppSource = keyof typeof APP_SOURCES;
+
+export function isAppSource(source: string): source is AppSource {
+  return Object.hasOwn(APP_SOURCES, source);
+}
+
+/** The OAuth app this user registered with `source`, or null until they have entered it. */
+export async function oauthApp(env: Env, userId: string, source: AppSource): Promise<OAuthApp | null> {
+  const rows = await get(env.DB, userId, [`${source}.client_id`, `${source}.client_secret`]);
+  const id = rows.get(`${source}.client_id`);
+  const secret = rows.get(`${source}.client_secret`);
   if (!id || !secret || secret.sealed !== 1) return null;
   return { clientId: id.value, clientSecret: await unseal(env.TOKEN_KEY, secret.value) };
 }
 
-export async function saveBasecampApp(env: Env, userId: string, clientId: string, clientSecret: string): Promise<void> {
+/** First-time setup of this user's `source` app: the secret is sealed, and a saved app is never replaced here. */
+export async function saveOAuthApp(env: Env, userId: string, source: AppSource, clientId: string, clientSecret: string): Promise<void> {
+  const { name, from } = APP_SOURCES[source];
   const id = clientId.trim();
   const secret = clientSecret.trim();
-  if (!/^[A-Za-z0-9_-]{8,200}$/.test(id)) throw new SettingsError("the client ID looks wrong: paste it from launchpad.37signals.com");
-  if (!/^[A-Za-z0-9_-]{8,200}$/.test(secret)) throw new SettingsError("the client secret looks wrong: paste it from launchpad.37signals.com");
-  const existing = await get(env.DB, userId, ["basecamp.client_id", "basecamp.client_secret"]);
+  if (!/^[A-Za-z0-9_-]{8,200}$/.test(id)) throw new SettingsError(`the client ID looks wrong: paste it from ${from}`);
+  if (!/^[A-Za-z0-9_-]{8,200}$/.test(secret)) throw new SettingsError(`the client secret looks wrong: paste it from ${from}`);
+  const existing = await get(env.DB, userId, [`${source}.client_id`, `${source}.client_secret`]);
   if (existing.size) {
-    if (existing.get("basecamp.client_secret")?.sealed !== 1) throw new SettingsError("the saved Basecamp client secret is not sealed; remove the Basecamp app settings and save it again");
-    throw new SettingsError("the Basecamp app is already saved");
+    if (existing.get(`${source}.client_secret`)?.sealed !== 1) throw new SettingsError(`the saved ${name} client secret is not sealed; remove the ${name} app settings and save it again`);
+    throw new SettingsError(`the ${name} app is already saved`);
   }
   const sealed = await seal(env.TOKEN_KEY, secret);
   const now = nowIso();
   const put = "INSERT INTO settings (user_id, key, value, sealed, updated_at) VALUES (?, ?, ?, ?, ?)";
   await env.DB.batch([
-    env.DB.prepare(put).bind(userId, "basecamp.client_id", id, 0, now),
-    env.DB.prepare(put).bind(userId, "basecamp.client_secret", sealed, 1, now),
+    env.DB.prepare(put).bind(userId, `${source}.client_id`, id, 0, now),
+    env.DB.prepare(put).bind(userId, `${source}.client_secret`, sealed, 1, now),
   ]);
+}
+
+/** The Basecamp OAuth app this user registered, or null until they have entered it. */
+export function basecampApp(env: Env, userId: string): Promise<OAuthApp | null> {
+  return oauthApp(env, userId, "basecamp");
+}
+
+/** The GitHub OAuth App this user registered, or null until they have entered it. */
+export function githubApp(env: Env, userId: string): Promise<OAuthApp | null> {
+  return oauthApp(env, userId, "github");
 }
 
 /** This user's agent seats' emails (lower-case): labelled "your agent" and never connectable. */
@@ -67,13 +91,24 @@ export async function saveAgentEmails(env: Env, userId: string, userEmail: strin
   return list;
 }
 
+interface PublicApp {
+  configured: boolean;
+  client_id: string | null;
+  updated_at: string | null;
+}
+
 /** What the Accounts page shows: whether each app is set, its client ID, never a secret. */
-export async function publicSettings(env: Env, userId: string): Promise<{ basecamp: { configured: boolean; client_id: string | null; updated_at: string | null }; agent_emails: string[] }> {
-  const rows = await get(env.DB, userId, ["basecamp.client_id", "basecamp.client_secret", "agent_emails"]);
-  const id = rows.get("basecamp.client_id");
-  const secret = rows.get("basecamp.client_secret");
+export async function publicSettings(env: Env, userId: string): Promise<Record<AppSource, PublicApp> & { agent_emails: string[] }> {
+  const sources = Object.keys(APP_SOURCES) as AppSource[];
+  const rows = await get(env.DB, userId, [...sources.flatMap((s) => [`${s}.client_id`, `${s}.client_secret`]), "agent_emails"]);
+  const app = (source: AppSource): PublicApp => {
+    const id = rows.get(`${source}.client_id`);
+    const secret = rows.get(`${source}.client_secret`);
+    return { configured: !!id && secret?.sealed === 1, client_id: id?.value ?? null, updated_at: id?.updated_at ?? null };
+  };
   return {
-    basecamp: { configured: !!id && secret?.sealed === 1, client_id: id?.value ?? null, updated_at: id?.updated_at ?? null },
+    basecamp: app("basecamp"),
+    github: app("github"),
     agent_emails: csv(rows.get("agent_emails")?.value),
   };
 }

@@ -4,6 +4,7 @@
  * Every function acts for one user, named by its required `userId`; the only exceptions say "AllUsers" or
  * "AnyUser" in their names and serve the callers that have no viewer (webhooks and the cron).
  */
+import { sourceOfAccount } from "./driver";
 import { extractLinks, type NewItem } from "./items";
 import { isUserId, userOfAccount } from "./users";
 import { nowIso } from "./util";
@@ -63,7 +64,7 @@ export function accountId(userId: string, source: string, identityId: string): s
 export async function upsertAccount(
   db: D1Database,
   userId: string,
-  a: { id: string; source: string; identityId: string; identityName: string | null; identityEmail: string | null; label: string; hookPath: string },
+  a: { id: string; source: string; identityId: string; identityName: string | null; identityEmail: string | null; label: string; hookPath: string | null },
 ): Promise<void> {
   const now = nowIso();
   await db
@@ -72,7 +73,7 @@ export async function upsertAccount(
        VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?, ?)
        ON CONFLICT(id) DO UPDATE SET identity_name = excluded.identity_name, identity_email = excluded.identity_email,
          label = excluded.label, status = 'ok', status_detail = NULL, connected_at = excluded.connected_at,
-         disconnected_at = NULL, hook_path = COALESCE(accounts.hook_path, excluded.hook_path)`,
+         disconnected_at = NULL, hook_path = CASE WHEN accounts.source = 'basecamp' THEN COALESCE(accounts.hook_path, excluded.hook_path) ELSE NULL END`,
     )
     .bind(a.id, userId, a.source, a.identityId, a.identityName, a.identityEmail, a.label, now, a.hookPath)
     .run();
@@ -144,7 +145,14 @@ export interface InsertResult {
   reopened: number;
 }
 
-export const IMPORTED_HISTORY_REASON = "cleared imported Basecamp history";
+const SOURCE_NAMES: Record<string, string> = { basecamp: "Basecamp", github: "GitHub" };
+
+/** The ledger reason the imported-history action writes for an account of `source`. */
+export function importedHistoryReason(source: string): string {
+  return `cleared imported ${SOURCE_NAMES[source] ?? source} history`;
+}
+
+export const IMPORTED_HISTORY_REASON = importedHistoryReason("basecamp");
 export const IMPORTED_HISTORY_VIA = "clear-history";
 
 /**
@@ -395,15 +403,17 @@ export async function drop(db: D1Database, userId: string, id: number, reason: s
   await requireChanged(db, userId, id, res[1]?.meta.changes, "item is already processed");
 }
 
+/** Every Open item of one sign-in to Processed (`dismissed`, `via: clear-history`); the source is the account id's. */
 export async function clearImportedHistoryItems(db: D1Database, userId: string, accountId: string, now = nowIso()): Promise<number> {
-  const eligible = "user_id = ? AND account_id = ? AND source = 'basecamp' AND state = 'open'";
+  const source = sourceOfAccount(accountId);
+  const eligible = "user_id = ? AND account_id = ? AND source = ? AND state = 'open'";
   const res = await db.batch([
     db
       .prepare(`INSERT INTO ledger (user_id, item_id, event, via, reason, at) SELECT user_id, id, 'dismissed', ?, ?, ? FROM items WHERE ${eligible}`)
-      .bind(IMPORTED_HISTORY_VIA, IMPORTED_HISTORY_REASON, now, userId, accountId),
+      .bind(IMPORTED_HISTORY_VIA, importedHistoryReason(source), now, userId, accountId, source),
     db
       .prepare(`UPDATE items SET state = 'processed', outcome = 'dismissed', defer_until = NULL, processed_at = ? WHERE ${eligible}`)
-      .bind(now, userId, accountId),
+      .bind(now, userId, accountId, source),
   ]);
   return res[1]?.meta.changes ?? 0;
 }
