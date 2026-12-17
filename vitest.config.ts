@@ -24,6 +24,13 @@ export default defineConfig(async () => {
     test: {
       setupFiles: ["./test/setup.ts"],
       exclude: ["test/web/**", "node_modules/**"],
+      // The workers pool cannot collect V8 coverage, so `npm run coverage` uses Istanbul.
+      coverage: {
+        provider: "istanbul" as const,
+        include: ["src/**"],
+        reporter: ["text", "text-summary", "json-summary"],
+        reportsDirectory: "./coverage/worker",
+      },
     },
   };
 });
