@@ -1,7 +1,7 @@
 // onetray's screen: one list, oldest first, with Open / Deferred / Processed and a source filter.
 // Every value from a source is put on the page as text (textContent), never as HTML.
 
-import { basecampConnectState, canClearImportedHistory, cliTokenLine, consumerLine, liveBasecamp } from "./accounts-view.js";
+import { canClearImportedHistory, cliTokenLine, connectState, consumerLine, hasWakeWebhooks, liveAccounts, SOURCES } from "./accounts-view.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const SOURCE_MARK = { basecamp: "BC", github: "GH", gmail: "M", slack: "SL" };
@@ -318,7 +318,7 @@ async function checkAccounts(generation) {
     const bad = live.filter((a) => a.status === "reauth" || a.status === "error");
     $("#acct-dot").hidden = bad.length === 0 && live.length > 0;
     if (state.view !== "accounts" && live.length === 0) {
-      banner(null, [document.createTextNode("No account connected yet. "), el("a", { href: "/accounts", "data-nav": true }, "Connect Basecamp")]);
+      banner(null, [document.createTextNode("No account connected yet. "), el("a", { href: "/accounts", "data-nav": true }, "Connect an account")]);
     } else if (state.view !== "accounts" && bad.some((a) => a.status === "reauth")) {
       banner(null, [document.createTextNode("An account needs you to sign in again. "), el("a", { href: "/accounts", "data-nav": true }, "Accounts")]);
     }
@@ -329,40 +329,57 @@ async function checkAccounts(generation) {
 
 let settingsCache = null;
 
-/** The Basecamp app the owner registers once at Launchpad, entered here: no environment variables, no deploy. */
-async function basecampSetup(accounts) {
+/** Where each source's OAuth app is registered, and what the owner approves; `redirect` is the redirect URI element. */
+const APP_STEPS = {
+  basecamp: {
+    register: (redirect) => ["At ", el("a", { href: "https://launchpad.37signals.com/integrations", target: "_blank", rel: "noopener" }, "launchpad.37signals.com/integrations"),
+      ", signed in to Basecamp as yourself, register an app: name onetray, website https://onetray.app, redirect URI ", redirect, "."],
+    approve: "Connect Basecamp and approve as yourself.",
+  },
+  github: {
+    register: (redirect) => ["At ", el("a", { href: "https://github.com/settings/applications/new", target: "_blank", rel: "noopener" }, "github.com/settings/applications/new"),
+      ", signed in to GitHub as yourself, register an OAuth App: name onetray, homepage https://onetray.app, authorization callback URL ", redirect, "."],
+    approve: "Connect GitHub and approve as yourself. onetray asks only to read your notifications and your email addresses; one of your verified GitHub emails must be the email you sign in to onetray with. It never writes to GitHub.",
+  },
+};
+
+/** Where to revoke a source's grant after disconnecting it. */
+const REVOKE_AT = { basecamp: "launchpad.37signals.com", github: "github.com/settings/applications" };
+
+/** A source's OAuth app, registered once with the platform and entered here: no environment variables, no deploy. */
+function appSetup(source, accounts) {
   const s = settingsCache;
-  const connectState = basecampConnectState(s, accounts);
-  const id = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "Client ID", placeholder: "Client ID", value: s.basecamp.client_id || "" });
-  const secret = el("input", { type: "password", autocomplete: "off", "aria-label": "Client secret", placeholder: "Client secret" });
+  const app = s[source] || {};
+  const name = SOURCE_NAME[source] || source;
+  const id = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": `${name} client ID`, placeholder: "Client ID", value: app.client_id || "" });
+  const secret = el("input", { type: "password", autocomplete: "off", "aria-label": `${name} client secret`, placeholder: "Client secret" });
   const msg = el("div", { class: "meta" });
   const form = el("form", { class: "setup", onsubmit: async (e) => {
     e.preventDefault();
     try {
-      await api("settings/basecamp", { client_id: id.value, client_secret: secret.value });
+      await api(`settings/${source}`, { client_id: id.value, client_secret: secret.value });
       if (state.view === "accounts") loadAccounts();
     } catch (err) {
       msg.textContent = err.message;
     }
   } }, id, secret, el("button", { type: "submit", class: "primary" }, "Save"), msg);
-  const redirect = el("code", {}, s.basecamp_redirect_uri);
+  const redirect = el("code", {}, s[`${source}_redirect_uri`] || "");
   const steps = el("ol", { class: "meta steps" },
-    el("li", {}, "At ", el("a", { href: "https://launchpad.37signals.com/integrations", target: "_blank", rel: "noopener" }, "launchpad.37signals.com/integrations"),
-      ", signed in to Basecamp as yourself, register an app: name onetray, website https://onetray.app, redirect URI ", redirect, "."),
+    el("li", {}, ...APP_STEPS[source].register(redirect)),
     el("li", {}, "Paste its client ID and secret here. The secret is sealed before it is stored and never shown again."),
-    el("li", {}, "Connect Basecamp and approve as yourself."),
+    el("li", {}, APP_STEPS[source].approve),
   );
   const connect = {
-    setup: () => el("button", { disabled: true, title: "Enter the Basecamp app first" }, "Connect Basecamp"),
-    connect: () => el("a", { href: "/oauth/basecamp/start", class: "btn primary" }, "Connect Basecamp"),
+    setup: () => el("button", { disabled: true, title: `Enter the ${name} app first` }, `Connect ${name}`),
+    connect: () => el("a", { href: `/oauth/${source}/start`, class: "btn primary" }, `Connect ${name}`),
     connected: () => null,
-  }[connectState]();
-  const connected = liveBasecamp(accounts).map((a) => a.label).join(", ");
+  }[connectState(s, accounts, source)]();
+  const connected = liveAccounts(accounts, source).map((a) => a.label).join(", ");
   return el("div", { class: "card" },
-    el("h3", {}, "Basecamp"),
-    s.basecamp.configured ? el("div", { class: "meta" }, `App entered (client ID ${s.basecamp.client_id}).`) : steps,
+    el("h3", {}, name),
+    app.configured ? el("div", { class: "meta" }, `App entered (client ID ${app.client_id}).`) : steps,
     connected ? el("div", { class: "meta" }, `Connected: ${connected}.`) : null,
-    s.basecamp.configured ? null : form,
+    app.configured ? null : form,
     connect ? el("div", { class: "actions" }, connect) : null,
   );
 }
@@ -419,24 +436,29 @@ async function loadAccounts(generation = ++state.loadGeneration) {
       const p = a.poller || {};
       const label = { ok: "Reading", reauth: "Sign in again", error: "Read failing", disconnected: "Disconnected" }[a.status] || a.status;
       const acts = [];
+      const name = SOURCE_NAME[a.source] || a.source;
       if (a.status !== "disconnected") {
         acts.push(el("button", { onclick: async () => { await act(a.id, "read"); } }, "Read now"));
-        acts.push(el("button", { title: "Ask Basecamp to ping onetray when something changes in each of your projects (visible to project admins)", onclick: async () => {
-          if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
-          await registerWebhooks(a.id);
-        } }, "Register wake webhooks"));
+        if (hasWakeWebhooks(a)) {
+          acts.push(el("button", { title: "Ask Basecamp to ping onetray when something changes in each of your projects (visible to project admins)", onclick: async () => {
+            if (!confirm("Register a webhook on every Basecamp project you are in, so changes reach onetray at once? Project members who can manage webhooks will see it.")) return;
+            await registerWebhooks(a.id);
+          } }, "Register wake webhooks"));
+        }
         if (canClearImportedHistory(a)) {
           acts.push(el("button", { class: "danger", onclick: async () => {
-            if (!confirm("Clear imported history? Open items from this Basecamp sign-in move to Processed. Deferred and already-processed items stay as they are. The next sync brings back only what is unread now.")) return;
+            if (!confirm(`Clear imported history? Open items from this ${name} sign-in move to Processed. Deferred and already-processed items stay as they are. The next sync brings back only what is unread now.`)) return;
             const result = await act(a.id, "clear-imported-history");
             if (result) alert(`${result.cleared} open item(s) cleared. Current unread items will return on the next sync.`);
           } }, "Clear imported history"));
         }
       }
-      acts.push(el("a", { href: "/oauth/basecamp/start", class: a.status === "reauth" ? "btn primary" : "btn" }, a.status === "disconnected" ? "Connect again" : "Sign in again"));
+      if (SOURCES.includes(a.source)) {
+        acts.push(el("a", { href: `/oauth/${a.source}/start`, class: a.status === "reauth" ? "btn primary" : "btn" }, a.status === "disconnected" ? "Connect again" : "Sign in again"));
+      }
       if (a.status !== "disconnected") {
         acts.push(el("button", { class: "danger", onclick: async () => {
-          if (!confirm("Disconnect? onetray forgets the sign-in and stops reading; items and history stay. Revoke the grant at launchpad.37signals.com too.")) return;
+          if (!confirm(`Disconnect? onetray forgets the sign-in and stops reading; items and history stay. Revoke the grant at ${REVOKE_AT[a.source] || `${name}'s settings`} too.`)) return;
           await act(a.id, "disconnect");
         } }, "Disconnect"));
       }
@@ -458,12 +480,13 @@ async function loadAccounts(generation = ++state.loadGeneration) {
       [c.access && c.owner_email, "Cloudflare Access verifies the owner"],
       [c.token_key, "Token key set (tokens and app secrets are sealed at rest)"],
       [c.basecamp_app, "Basecamp app entered"],
+      [c.github_app, "GitHub app entered (optional)"],
       [c.agent_emails > 0, `Agent seats named (${c.agent_emails}; optional): labelled "your agent", never connectable`],
     ];
     box.replaceChildren(
       el("h2", {}, "Accounts"),
       ...cards,
-      await basecampSetup(accounts),
+      ...SOURCES.map((source) => appSetup(source, accounts)),
       el("h2", {}, "Agent seats"),
       agentSeats(settingsCache),
       el("h2", {}, "Command-line sign-ins"),

@@ -1,15 +1,16 @@
 /**
- * The onetray Worker: the tray API, Basecamp sign-in, webhook wake-ups, command-line sign-ins and the cron sweep.
- * The screen is static assets; only /api/*, /oauth/*, /device, /hooks/* and /cli/* run here.
+ * The onetray Worker: the tray API, Basecamp and GitHub sign-in, webhook wake-ups, command-line sign-ins and the
+ * cron sweep. The screen is static assets; only /api/*, /oauth/*, /device, /hooks/* and /cli/* run here.
  * /api/*, /oauth/* and /device answer only a user (a verified Cloudflare Access identity whose email has a
  * `users` row), and every read and write they make is that user's own.
  * /hooks/* sits outside Access and is checked here by its random path segment, and only ever wakes a poller.
  * /cli/* sits outside Access and is checked here by bearer token (src/cli.ts); a token reads only its user's stream.
  */
-import { MAX_SEATS, pollerStub } from "./account";
+import { pollerStub } from "./account";
 import { viewer, type Viewer } from "./access";
-import { BasecampApi, BasecampError } from "./basecamp/api";
-import { authorizeUrl, exchangeCode, redirectUri } from "./basecamp/oauth";
+import { BasecampApi } from "./basecamp/api";
+import { MAX_SEATS } from "./basecamp/driver";
+import { authorizeUrl as basecampAuthorizeUrl, exchangeCode as basecampExchangeCode, redirectUri as basecampRedirectUri } from "./basecamp/oauth";
 import type { Seat } from "./basecamp/reader";
 import { cli, device } from "./cli";
 import {
@@ -37,8 +38,29 @@ import {
   type MuteScope,
   type View,
 } from "./db";
+import type { ConnectInput } from "./driver";
 import type { Env } from "./env";
-import { agentEmails, basecampApp, publicSettings, saveAgentEmails, saveBasecampApp, SettingsError } from "./settings";
+import { GithubApi } from "./github/api";
+import {
+  authorizeUrl as githubAuthorizeUrl,
+  exactScopes,
+  exchangeCode as githubExchangeCode,
+  grantedScopes,
+  redirectUri as githubRedirectUri,
+  SCOPES as GITHUB_SCOPES,
+} from "./github/oauth";
+import {
+  agentEmails,
+  APP_SOURCES,
+  isAppSource,
+  oauthApp,
+  publicSettings,
+  saveAgentEmails,
+  saveOAuthApp,
+  SettingsError,
+  type AppSource,
+  type OAuthApp,
+} from "./settings";
 import { listConsumers } from "./stream";
 import { listTokens, revokeToken } from "./tokens";
 import { json, randomToken, sameSecret } from "./util";
@@ -47,6 +69,7 @@ export { AccountPoller } from "./account";
 
 const VIEWS: View[] = ["open", "deferred", "processed"];
 const OAUTH_CALLBACK_BUDGET = MAX_SEATS + 3;
+const GITHUB_CALLBACK_BUDGET = 3;
 const SCOPES: MuteScope[] = ["thread", "sender", "container"];
 
 function page(title: string, body: string, status = 200): Response {
@@ -59,102 +82,166 @@ function page(title: string, body: string, status = 200): Response {
 }
 
 async function hooks(request: Request, env: Env, parts: string[]): Promise<Response> {
-  // /hooks/basecamp/<account id>/<random path segment>
+  // /hooks/<source>/<account id>/<random path segment>; the source must be the account's own.
   const [source, accountId, secret] = parts;
-  if (parts.length !== 3 || request.method !== "POST" || source !== "basecamp" || !accountId || !secret) return new Response("not found", { status: 404 });
+  if (parts.length !== 3 || request.method !== "POST" || !source || !accountId || !secret) return new Response("not found", { status: 404 });
   const acct = await getAccountAnyUser(env.DB, accountId); // no viewer here: the account id already names its user
-  if (!acct || acct.status === "disconnected" || !acct.hook_path || !sameSecret(secret, acct.hook_path)) {
+  if (!acct || acct.source !== source || acct.status === "disconnected" || !acct.hook_path || !sameSecret(secret, acct.hook_path)) {
     return new Response("not found", { status: 404 });
   }
   await pollerStub(env, accountId).wake(); // the payload is never read: Basecamp signs nothing, so a hook only says "look now"
   return new Response(null, { status: 204 });
 }
 
-const NOT_SET_UP = ["Basecamp sign-in is not set up yet", "Enter your Basecamp app's client ID and secret on the Accounts page first."] as const;
-
-async function startBasecamp(env: Env, who: Viewer): Promise<Response> {
-  const app = env.TOKEN_KEY ? await basecampApp(env, who.userId) : null;
-  if (!app) return page(...NOT_SET_UP, 409);
-  const state = randomToken();
-  await newOAuthState(env.DB, who.userId, "basecamp", state);
-  return Response.redirect(authorizeUrl(env, app, state), 302);
+function notSetUp(source: AppSource): Response {
+  const { name } = APP_SOURCES[source];
+  return page(`${name} sign-in is not set up yet`, `Enter your ${name} app's client ID and secret on the Accounts page first.`, 409);
 }
 
-async function basecampCallback(request: Request, env: Env, who: Viewer): Promise<Response> {
+/** What a source's callback learned about the sign-in: the poller's input and the account's label, or a refusal page. */
+type Identified = { input: ConnectInput; label: string } | Response;
+
+/** Basecamp: Launchpad's identity email must be the viewer's Access email, and each bc3 account becomes a seat. */
+async function identifyBasecamp(env: Env, who: Viewer, app: OAuthApp, code: string): Promise<Identified> {
+  const token = await basecampExchangeCode(env, app, code);
+  const api = new BasecampApi(token.access_token, env.USER_AGENT, OAUTH_CALLBACK_BUDGET);
+  const auth = await api.authorization();
+  const email = auth.identity?.email_address?.trim().toLowerCase() ?? null;
+  if (!email || email !== who.email) {
+    return page(
+      "That is not the owner's Basecamp identity",
+      `Sign in to Basecamp as ${who.email} and try again. Nothing from this sign-in was stored.`,
+      403,
+    );
+  }
+  if ((await agentEmails(env, who.userId)).includes(email)) {
+    return page("That is an agent's seat", `${email} is listed as an agent seat. Nothing from this sign-in was stored.`, 403);
+  }
+  const bc3 = (auth.accounts ?? []).filter((a) => a.product === "bc3");
+  if (bc3.length === 0) return page("No Basecamp account", "That sign-in has no Basecamp (bc3) account to read.", 400);
+  if (bc3.length > MAX_SEATS) return page("Too many Basecamp accounts", `This version supports up to ${MAX_SEATS} accounts in one sign-in.`, 400);
+  const seats: Seat[] = [];
+  for (const a of bc3) {
+    const me = await api.profile(a.href);
+    seats.push({ accountId: a.id, name: a.name, href: a.href, personId: me.id, personSgid: me.attachable_sgid ?? null });
+  }
+  const identityId = String(auth.identity.id);
+  const identityName = [auth.identity.first_name, auth.identity.last_name].filter(Boolean).join(" ") || null;
+  return {
+    input: { accountId: accountId(who.userId, "basecamp", identityId), token, identityId, identityName, identityEmail: email, seats },
+    label: seats.map((s) => s.name).join(", "),
+  };
+}
+
+/**
+ * GitHub: the grant must be exactly the `notifications` and `user:email` scopes, and one of the GitHub account's
+ * verified emails must be the viewer's Access email. The GitHub user id is pinned; the account is labelled by login.
+ */
+async function identifyGithub(env: Env, who: Viewer, app: OAuthApp, code: string): Promise<Identified> {
+  const token = await githubExchangeCode(env, app, code);
+  if (!exactScopes(token.scope)) {
+    return page(
+      "GitHub granted different scopes",
+      `onetray needs exactly ${GITHUB_SCOPES.join(" and ")}; this sign-in granted ${grantedScopes(token.scope).join(", ") || "none"}. ` +
+        "Revoke onetray at github.com/settings/applications, then connect again. Nothing from this sign-in was stored.",
+      403,
+    );
+  }
+  const api = new GithubApi(token.access_token, env.USER_AGENT, GITHUB_CALLBACK_BUDGET);
+  const me = await api.user();
+  if (!Number.isSafeInteger(me.id) || me.id <= 0 || !/^[A-Za-z0-9-]{1,39}$/.test(me.login ?? "")) throw new Error("GET /user: unreadable user");
+  const verified = (await api.emails()).filter((e) => e.verified === true).map((e) => String(e.email).trim().toLowerCase());
+  if (!verified.includes(who.email)) {
+    return page(
+      "That is not the owner's GitHub identity",
+      `Sign in to GitHub with an account where ${who.email} is a verified email, and try again. Nothing from this sign-in was stored.`,
+      403,
+    );
+  }
+  if ((await agentEmails(env, who.userId)).includes(who.email)) {
+    return page("That is an agent's seat", `${who.email} is listed as an agent seat. Nothing from this sign-in was stored.`, 403);
+  }
+  const identityId = String(me.id);
+  return {
+    input: {
+      accountId: accountId(who.userId, "github", identityId),
+      token: { access_token: token.access_token },
+      identityId,
+      identityName: me.name?.trim() || me.login,
+      identityEmail: who.email,
+      login: me.login,
+      seats: [],
+    },
+    label: me.login,
+  };
+}
+
+const SIGN_IN: Record<AppSource, { authorizeUrl: (env: Env, app: OAuthApp, state: string) => string; identify: typeof identifyBasecamp }> = {
+  basecamp: { authorizeUrl: basecampAuthorizeUrl, identify: identifyBasecamp },
+  github: { authorizeUrl: githubAuthorizeUrl, identify: identifyGithub },
+};
+
+async function startOAuth(env: Env, who: Viewer, source: AppSource): Promise<Response> {
+  const app = env.TOKEN_KEY ? await oauthApp(env, who.userId, source) : null;
+  if (!app) return notSetUp(source);
+  const state = randomToken();
+  await newOAuthState(env.DB, who.userId, source, state);
+  return Response.redirect(SIGN_IN[source].authorizeUrl(env, app, state), 302);
+}
+
+/**
+ * Stage the grant in the account's poller, write the Accounts row, then commit. A failure this attempt still owns
+ * puts the Accounts row back as it was (or removes a first connection's row), so nothing half-connected remains.
+ */
+async function connect(env: Env, who: Viewer, input: ConnectInput, label: string): Promise<void> {
+  const id = input.accountId;
+  const existing = await getAccount(env.DB, who.userId, id);
+  const stub = pollerStub(env, id);
+  const attempt = randomToken();
+  let accountSaved = false;
+  try {
+    await stub.stageSignIn(input, attempt);
+    accountSaved = true;
+    await stub.commitSignIn(attempt, { label, hookPath: randomToken() });
+  } catch (e) {
+    let ownsAttempt = false;
+    try {
+      ownsAttempt = await stub.cancelSignIn(attempt);
+    } catch {}
+    if (!ownsAttempt) throw e;
+    if (accountSaved) {
+      if (existing) await restoreAccount(env.DB, who.userId, existing);
+      else await deleteAccount(env.DB, who.userId, id);
+    }
+    if (!existing) {
+      try {
+        await stub.disconnect();
+      } catch {}
+      await markDisconnected(env.DB, who.userId, id);
+    }
+    throw e;
+  }
+}
+
+async function oauthCallback(request: Request, env: Env, who: Viewer, source: AppSource): Promise<Response> {
+  const { name } = APP_SOURCES[source];
   const url = new URL(request.url);
   const state = url.searchParams.get("state") ?? "";
   const code = url.searchParams.get("code") ?? "";
-  if (!state || !(await takeOAuthState(env.DB, who.userId, "basecamp", state))) {
+  if (!state || !(await takeOAuthState(env.DB, who.userId, source, state))) {
     return page("Sign-in expired", "That sign-in link is stale or was already used. Start again from Accounts.", 400);
   }
-  if (url.searchParams.get("error")) return page("Basecamp sign-in was not completed", url.searchParams.get("error")!, 400);
+  if (url.searchParams.get("error")) return page(`${name} sign-in was not completed`, url.searchParams.get("error")!, 400);
   if (!code) return page("Sign-in expired", "That sign-in callback did not include a code. Start again from Accounts.", 400);
-  const app = await basecampApp(env, who.userId);
-  if (!app) return page(...NOT_SET_UP, 409);
-  let token;
+  const app = await oauthApp(env, who.userId, source);
+  if (!app) return notSetUp(source);
   try {
-    token = await exchangeCode(env, app, code);
+    const identified = await SIGN_IN[source].identify(env, who, app, code);
+    if (identified instanceof Response) return identified;
+    await connect(env, who, identified.input, identified.label);
+    return Response.redirect(`${env.PUBLIC_URL.replace(/\/+$/, "")}/accounts?connected=${encodeURIComponent(identified.input.accountId)}`, 302);
   } catch (e) {
-    return page("Basecamp sign-in failed", (e as Error).message, 502);
-  }
-  const api = new BasecampApi(token.access_token, env.USER_AGENT, OAUTH_CALLBACK_BUDGET);
-  try {
-    const auth = await api.authorization();
-    const email = auth.identity?.email_address?.trim().toLowerCase() ?? null;
-    if (!email || email !== who.email) {
-      return page(
-        "That is not the owner's Basecamp identity",
-        `Sign in to Basecamp as ${who.email} and try again. Nothing from this sign-in was stored.`,
-        403,
-      );
-    }
-    if ((await agentEmails(env, who.userId)).includes(email)) {
-      return page("That is an agent's seat", `${email} is listed as an agent seat. Nothing from this sign-in was stored.`, 403);
-    }
-    const bc3 = (auth.accounts ?? []).filter((a) => a.product === "bc3");
-    if (bc3.length === 0) return page("No Basecamp account", "That sign-in has no Basecamp (bc3) account to read.", 400);
-    if (bc3.length > MAX_SEATS) return page("Too many Basecamp accounts", `This version supports up to ${MAX_SEATS} accounts in one sign-in.`, 400);
-    const seats: Seat[] = [];
-    for (const a of bc3) {
-      const me = await api.profile(a.href);
-      seats.push({ accountId: a.id, name: a.name, href: a.href, personId: me.id, personSgid: me.attachable_sgid ?? null });
-    }
-    const identityId = String(auth.identity.id);
-    const id = accountId(who.userId, "basecamp", identityId);
-    const identityName = [auth.identity.first_name, auth.identity.last_name].filter(Boolean).join(" ") || null;
-    const existing = await getAccount(env.DB, who.userId, id);
-    const stub = pollerStub(env, id);
-    const attempt = randomToken();
-    let accountSaved = false;
-    try {
-      await stub.stageSignIn({ accountId: id, token, identityId, identityName, identityEmail: email, seats }, attempt);
-      accountSaved = true;
-      await stub.commitSignIn(attempt, {
-        label: seats.map((s) => s.name).join(", "),
-        hookPath: randomToken(),
-      });
-    } catch (e) {
-      let ownsAttempt = false;
-      try {
-        ownsAttempt = await stub.cancelSignIn(attempt);
-      } catch {}
-      if (!ownsAttempt) throw e;
-      if (accountSaved) {
-        if (existing) await restoreAccount(env.DB, who.userId, existing);
-        else await deleteAccount(env.DB, who.userId, id);
-      }
-      if (!existing) {
-        try {
-          await stub.disconnect();
-        } catch {}
-        await markDisconnected(env.DB, who.userId, id);
-      }
-      throw e;
-    }
-    return Response.redirect(`${env.PUBLIC_URL.replace(/\/+$/, "")}/accounts?connected=${encodeURIComponent(id)}`, 302);
-  } catch (e) {
-    const msg = e instanceof BasecampError ? e.message : (e as Error).message;
-    return page("Basecamp sign-in failed", msg, 502);
+    return page(`${name} sign-in failed`, (e as Error).message, 502);
   }
 }
 
@@ -247,7 +334,7 @@ async function api(request: Request, env: Env, parts: string[], who: Viewer): Pr
     const stub = pollerStub(env, acct.id);
     if (verb === "read") return json({ ok: await stub.wake() });
     if (verb === "clear-imported-history") {
-      if (acct.source !== "basecamp" || acct.status === "disconnected" || acct.status === "reauth") return json({ error: "account is not polling" }, 409);
+      if (!isAppSource(acct.source) || acct.status === "disconnected" || acct.status === "reauth") return json({ error: "account is not polling" }, 409);
       const status = await stub.status();
       if (!status.connected || status.halted) return json({ error: "account is not polling" }, 409);
       return json({ ok: true, cleared: await stub.clearImportedHistory() });
@@ -258,6 +345,7 @@ async function api(request: Request, env: Env, parts: string[], who: Viewer): Pr
       return json({ ok: true });
     }
     if (verb === "webhooks") {
+      if (acct.source !== "basecamp") return json({ error: "only Basecamp accounts have wake webhooks" }, 409);
       if (!acct.hook_path) return json({ error: "account has no hook path" }, 409);
       const payload = `${env.PUBLIC_URL.replace(/\/+$/, "")}/hooks/basecamp/${acct.id}/${acct.hook_path}`;
       return json({ ok: true, ...(await stub.registerWebhooks(payload)) });
@@ -267,12 +355,12 @@ async function api(request: Request, env: Env, parts: string[], who: Viewer): Pr
 
   // In-app setup: the user enters each platform's OAuth app here, never as a Worker secret.
   if (parts.length === 1 && head === "settings" && method === "GET") {
-    return json({ ...(await publicSettings(env, userId)), basecamp_redirect_uri: redirectUri(env) });
+    return json({ ...(await publicSettings(env, userId)), basecamp_redirect_uri: basecampRedirectUri(env), github_redirect_uri: githubRedirectUri(env) });
   }
-  if (parts.length === 2 && head === "settings" && idPart === "basecamp" && method === "POST") {
+  if (parts.length === 2 && head === "settings" && idPart && isAppSource(idPart) && method === "POST") {
     if (!env.TOKEN_KEY) return json({ error: "TOKEN_KEY is not set on the Worker" }, 503);
     const b = await body(request);
-    await saveBasecampApp(env, userId, String(b.client_id ?? ""), String(b.client_secret ?? ""));
+    await saveOAuthApp(env, userId, idPart, String(b.client_id ?? ""), String(b.client_secret ?? ""));
     return json({ ok: true, ...(await publicSettings(env, userId)) });
   }
   if (parts.length === 2 && head === "settings" && idPart === "agents" && method === "POST") {
@@ -299,6 +387,7 @@ async function api(request: Request, env: Env, parts: string[], who: Viewer): Pr
         owner_email: !!env.OWNER_EMAIL,
         token_key: !!env.TOKEN_KEY,
         basecamp_app: settings.basecamp.configured,
+        github_app: settings.github.configured,
         agent_emails: settings.agent_emails.length,
       },
       accounts: accounts.map((a) => ({ id: a.id, label: a.label, status: a.status, last_ok_at: a.last_ok_at, detail: a.status_detail })),
@@ -321,8 +410,11 @@ export default {
         if (!who) return parts[0] === "api" ? json({ error: "forbidden" }, 403) : new Response("forbidden", { status: 403 });
         if (parts[0] === "api") return await api(request, env, parts.slice(1), who);
         if (parts[0] === "device") return await device(request, env, who);
-        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "start" && request.method === "GET") return await startBasecamp(env, who);
-        if (parts.length === 3 && parts[1] === "basecamp" && parts[2] === "callback" && request.method === "GET") return await basecampCallback(request, env, who);
+        const source = parts[1] ?? "";
+        if (parts.length === 3 && isAppSource(source) && request.method === "GET") {
+          if (parts[2] === "start") return await startOAuth(env, who, source);
+          if (parts[2] === "callback") return await oauthCallback(request, env, who, source);
+        }
         return new Response("not found", { status: 404 });
       }
       return env.ASSETS.fetch(request);
