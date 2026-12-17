@@ -13,12 +13,14 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run && vitest run -c vitest.web.config.ts",
     "check": "tsc --noEmit && npm test",
+    "coverage": "vitest run --coverage && vitest run -c vitest.web.config.ts --coverage",
     "migrate:local": "wrangler d1 migrations apply onetray --local",
     "migrate:remote": "wrangler d1 migrations apply onetray --remote"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.9.2",
     "@cloudflare/workers-types": "5.20261125.1",
+    "@vitest/coverage-istanbul": "4.1.12",
     "typescript": "5.9.3",
     "vitest": "4.1.12",
     "wrangler": "4.168.0"
