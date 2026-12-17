@@ -148,7 +148,7 @@ an hourly identity-check poll, and each budget-bounded wake-webhook registration
 the 50-subrequest limit; the screen continues only while calls make progress, and polling covers
 projects that remain without a wake webhook.
 Each poll budgets at most 40 Basecamp requests. Workers Paid is the lever for raising that
-account limit later. A GitHub poll makes one request when nothing changed (a 304), and at most
-three (the hourly identity check and two pages of notifications), no sooner than GitHub's
-`X-Poll-Interval`. Free also allows 10 ms of CPU per invocation, which a large
+account limit later. A GitHub poll makes one request when nothing changed (a 304), and budgets at
+most five requests: five notification pages normally, or the hourly identity check and four pages.
+It runs no sooner than GitHub's `X-Poll-Interval`. Free also allows 10 ms of CPU per invocation, which a large
 `/my/readings.json` could exceed; Workers Paid ($5 a month) lifts it to 30 seconds.

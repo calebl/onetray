@@ -113,6 +113,14 @@ describe("thread activity", () => {
     expect(first.items.map((i) => i.externalKey)).toEqual(["thread:5:2026-12-16T10:00:00Z"]);
     expect(again.items.map((i) => [i.externalKey, i.threadKey])).toEqual([["thread:5:2026-12-16T11:30:00Z", "github:octo-owner:acme/widgets:5"]]);
   });
+
+  it("orders same-second thread ids numerically across a digit-width rollover", async () => {
+    const at = "2026-12-16T10:00:00Z";
+    gh.threads = [thread(999, { at })];
+    await read();
+    gh.threads = [thread(1000, { at }), thread(999, { at })];
+    expect((await read()).items.map((i) => i.externalKey)).toEqual([`thread:1000:${at}`]);
+  });
 });
 
 describe("the read cap", () => {
@@ -140,14 +148,14 @@ describe("the read cap", () => {
 
   it("keeps the first-sync handoff tie-safe when threads share updated_at", async () => {
     const at = "2026-12-16T12:00:00Z";
-    gh.threads = Array.from({ length: 101 }, (_, i) => thread(String(i + 1).padStart(3, "0"), { at }));
+    gh.threads = Array.from({ length: 101 }, (_, i) => thread(901 + i, { at }));
     const first = await read();
     expect(first.items.filter((i) => i.kind !== "overflow")).toHaveLength(100);
-    expect(cursor.floor).toEqual({ updatedAt: at, id: "002" });
+    expect(cursor.floor).toEqual({ updatedAt: at, id: "902" });
 
-    gh.threads = [thread(500, { at: "2026-12-16T13:00:00Z" }), ...gh.threads];
+    gh.threads = [thread(1002, { at }), ...gh.threads];
     const later = await read();
-    expect(later.items.map((i) => i.externalKey)).toEqual(["thread:500:2026-12-16T13:00:00Z"]);
+    expect(later.items.map((i) => i.externalKey)).toEqual([`thread:1002:${at}`]);
   });
 
   it("delivers a later 130-thread burst across bounded reads without skips or repeats", async () => {

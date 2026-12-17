@@ -13,7 +13,7 @@ import { userOfAccount } from "../users";
 import { GithubApi, GithubBudgetSpent, GithubError } from "./api";
 import { readNotifications, type GithubCursor } from "./reader";
 
-/** Requests one read may make: the hourly identity check and two pages of notifications, with room to spare. */
+/** Requests one read may make: five notification pages, or the hourly identity check and four pages. */
 export const READ_BUDGET = 5;
 const CURSOR = "github:cursor";
 const POLL = "github:poll";

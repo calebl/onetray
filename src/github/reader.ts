@@ -193,7 +193,12 @@ function overflowItem(oldestListed: GithubCursorPoint, who: Reader): NewItem {
 }
 
 const pointOf = (t: GhThread): GithubCursorPoint => ({ updatedAt: t.updated_at, id: String(t.id) });
-const comparePoints = (a: GithubCursorPoint, b: GithubCursorPoint): number => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id);
+const compareIds = (a: string, b: string): number => {
+  const left = a.replace(/^0+(?=\d)/, "");
+  const right = b.replace(/^0+(?=\d)/, "");
+  return left.length - right.length || left.localeCompare(right);
+};
+const comparePoints = (a: GithubCursorPoint, b: GithubCursorPoint): number => a.updatedAt.localeCompare(b.updatedAt) || compareIds(a.id, b.id);
 const laterPoint = (a: GithubCursorPoint | undefined, b: GithubCursorPoint | undefined): GithubCursorPoint | undefined =>
   !a ? b : !b ? a : comparePoints(a, b) >= 0 ? a : b;
 const earlierPoint = (a: GithubCursorPoint | undefined, b: GithubCursorPoint | undefined): GithubCursorPoint | undefined =>
