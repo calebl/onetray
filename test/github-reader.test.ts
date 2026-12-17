@@ -126,20 +126,48 @@ describe("the read cap", () => {
     expect(listed.at(-1)!.externalKey).toMatch(/^thread:100:/);
     const handoff = r.items.find((i) => i.kind === "overflow")!;
     expect(handoff).toMatchObject({ title: "More unread on GitHub", url: "https://github.com/notifications", createdAt: listed.at(-1)!.createdAt });
-    expect(cursor.floor).toBe(listed.at(-1)!.createdAt);
+    expect(cursor.floor).toEqual({ updatedAt: listed.at(-1)!.createdAt, id: "100" });
   });
 
   it("never lists the threads handed off to GitHub on a later read", async () => {
     gh.threads = threads(130);
     await read();
-    // The owner read the newest 90 on GitHub and one thread has new activity: the 30 handed off now fit one page.
     gh.threads = [thread(500, { at: "2026-12-16T13:00:00Z" }), ...threads(130).slice(90)];
     const r = await read();
     expect(notificationCalls()).toHaveLength(3);
-    expect(r.items.map((i) => i.externalKey)).toContain("thread:500:2026-12-16T13:00:00Z");
-    expect(r.items.filter((i) => /^thread:(9[1-9]|100):/.test(i.externalKey))).toHaveLength(10); // already stored: deduplicated on save
-    expect(r.items.some((i) => /^thread:1(0[1-9]|[12]\d|30):/.test(i.externalKey))).toBe(false);
-    expect(r.items.some((i) => i.kind === "overflow")).toBe(false);
+    expect(r.items.map((i) => i.externalKey)).toEqual(["thread:500:2026-12-16T13:00:00Z"]);
+  });
+
+  it("keeps the first-sync handoff tie-safe when threads share updated_at", async () => {
+    const at = "2026-12-16T12:00:00Z";
+    gh.threads = Array.from({ length: 101 }, (_, i) => thread(String(i + 1).padStart(3, "0"), { at }));
+    const first = await read();
+    expect(first.items.filter((i) => i.kind !== "overflow")).toHaveLength(100);
+    expect(cursor.floor).toEqual({ updatedAt: at, id: "002" });
+
+    gh.threads = [thread(500, { at: "2026-12-16T13:00:00Z" }), ...gh.threads];
+    const later = await read();
+    expect(later.items.map((i) => i.externalKey)).toEqual(["thread:500:2026-12-16T13:00:00Z"]);
+  });
+
+  it("delivers a later 130-thread burst across bounded reads without skips or repeats", async () => {
+    gh.threads = [thread(1, { at: "2026-12-16T10:00:00Z" })];
+    await read(2);
+    gh.threads = [...threads(130, "2026-12-16T14:00:00Z", 1000), thread(1, { at: "2026-12-16T10:00:00Z" })];
+
+    const first = await read(2);
+    expect(first.items).toHaveLength(100);
+    expect(first.items.some((i) => i.kind === "overflow")).toBe(false);
+    expect(cursor.catchup).toBeDefined();
+
+    const second = await read(2);
+    expect(second.items).toHaveLength(30);
+    expect(cursor.catchup).toBeUndefined();
+    const keys = [...first.items, ...second.items].map((i) => i.externalKey);
+    expect(new Set(keys).size).toBe(130);
+    expect(keys).toContain("thread:1000:2026-12-16T14:00:00Z");
+    expect(keys).toContain("thread:1129:2026-12-16T11:51:00Z");
+    expect(notificationCalls()).toHaveLength(4);
   });
 
   it("stops paging once it reaches activity it already read", async () => {

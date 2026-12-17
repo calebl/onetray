@@ -13,20 +13,40 @@ import { oneLine } from "../util";
 import { GITHUB_API, type GithubApi } from "./api";
 import type { GhThread } from "./types";
 
-/** At most this many threads are listed by one read, the first read included; the rest are handed off to GitHub. */
+/** At most this many threads are listed by the first read; the rest are handed off to GitHub. */
 export const READ_CAP = 100;
 const PER_PAGE = 50;
 export const NOTIFICATIONS_URL = `${GITHUB_API}/notifications?all=false&per_page=${PER_PAGE}`;
 const INBOX_URL = "https://github.com/notifications";
 
+export interface GithubCursorPoint {
+  updatedAt: string;
+  id: string;
+}
+
+interface GithubCatchup {
+  /** The completed cursor this catch-up must reach. */
+  stop: GithubCursorPoint;
+  /** The newest and oldest activities already returned from this catch-up. */
+  newest: GithubCursorPoint;
+  through: GithubCursorPoint;
+  /** The next page in the same GitHub snapshot. */
+  next: string;
+  lastModified: string | null;
+}
+
 /** What the poller keeps between reads. */
 export interface GithubCursor {
-  /** The Last-Modified of the last list read, sent back as If-Modified-Since. */
+  /** Distinguishes an empty completed first sync from a first sync not yet attempted. */
+  initialized?: boolean;
+  /** The Last-Modified of the last completed list read, sent back as If-Modified-Since. */
   lastModified?: string;
-  /** The newest `updated_at` read so far: a read pages back only until it reaches it. */
-  newest?: string;
-  /** Set when a read hit the cap: threads older than this were handed off to GitHub and are never listed. */
-  floor?: string;
+  /** The newest activity read so far. */
+  newest?: GithubCursorPoint;
+  /** On the first read, the oldest listed activity; older threads were handed off to GitHub. */
+  floor?: GithubCursorPoint;
+  /** An unfinished later read, resumed on the next poll without losing its original boundary. */
+  catchup?: GithubCatchup;
 }
 
 export interface GithubRead {
@@ -151,9 +171,9 @@ function threadItem(t: GhThread, who: Reader): NewItem {
 }
 
 /** The visible handoff when a read reached its cap: the rest are read in GitHub's own inbox. */
-function overflowItem(oldestListed: string, who: Reader): NewItem {
+function overflowItem(oldestListed: GithubCursorPoint, who: Reader): NewItem {
   return {
-    externalKey: `overflow:${oldestListed}`,
+    externalKey: `overflow:${oldestListed.updatedAt}:${oldestListed.id}`,
     kind: "overflow",
     kindLabel: "has more unread",
     accountLabel: who.login,
@@ -168,48 +188,93 @@ function overflowItem(oldestListed: string, who: Reader): NewItem {
     containerId: null,
     containerName: null,
     threadKey: `github:${who.login}:-:overflow`,
-    createdAt: oldestListed,
+    createdAt: oldestListed.updatedAt,
   };
 }
 
-const later = (a: string | undefined, b: string | undefined): string | undefined => (!a ? b : !b ? a : a > b ? a : b);
+const pointOf = (t: GhThread): GithubCursorPoint => ({ updatedAt: t.updated_at, id: String(t.id) });
+const comparePoints = (a: GithubCursorPoint, b: GithubCursorPoint): number => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id);
+const laterPoint = (a: GithubCursorPoint | undefined, b: GithubCursorPoint | undefined): GithubCursorPoint | undefined =>
+  !a ? b : !b ? a : comparePoints(a, b) >= 0 ? a : b;
+const earlierPoint = (a: GithubCursorPoint | undefined, b: GithubCursorPoint | undefined): GithubCursorPoint | undefined =>
+  !a ? b : !b ? a : comparePoints(a, b) <= 0 ? a : b;
 
 /**
  * One read of the owner's unread notifications. The first page is conditional on the last Last-Modified, so an
- * unchanged inbox answers 304 and reads nothing more. A changed inbox is read newest first, a page at a time,
- * until it reaches activity already read or READ_CAP threads; past the cap, a handoff item points at GitHub.
+ * unchanged inbox answers 304 and reads nothing more. The first read lists at most READ_CAP threads. Later reads
+ * continue across polls when the request budget cannot reach the saved cursor in one pass.
  */
 export async function readNotifications(api: GithubApi, who: Reader, cursor: GithubCursor): Promise<GithubRead> {
-  const first = await api.notifications(NOTIFICATIONS_URL, cursor.lastModified ?? null);
-  if (first.notModified) return { items: [], cursor, pollInterval: first.pollInterval, notModified: true };
-  const stopAt = later(cursor.newest, cursor.floor);
+  const initial = cursor.initialized !== true && !cursor.newest;
+  let page = await api.notifications(cursor.catchup?.next ?? NOTIFICATIONS_URL, cursor.catchup || initial ? null : cursor.lastModified ?? null);
+  if (page.notModified) return { items: [], cursor, pollInterval: page.pollInterval, notModified: true };
+
+  if (cursor.catchup && cursor.catchup.lastModified && page.lastModified && page.lastModified !== cursor.catchup.lastModified) {
+    page = await api.notifications(NOTIFICATIONS_URL);
+  }
+  const first = page;
+  const stop = cursor.catchup?.stop ?? cursor.newest ?? { updatedAt: "", id: "" };
   const fetched: GhThread[] = [];
-  let page = first;
-  let more = false;
+  let complete = false;
+  let nextPage = page.next;
   for (;;) {
-    fetched.push(...page.threads.filter((t) => t.unread !== false && typeof t.updated_at === "string" && t.id != null));
-    if (stopAt && fetched.some((t) => t.updated_at < stopAt)) break; // the rest was read before
-    if (!page.next) break;
-    if (fetched.length >= READ_CAP) {
-      more = true;
+    const valid = page.threads.filter((t) => t.unread !== false && typeof t.updated_at === "string" && t.id != null);
+    fetched.push(...valid);
+    const passedStop = !!stop && valid.some((t) => t.updated_at < stop.updatedAt);
+    if (!page.next || passedStop) {
+      complete = true;
+      nextPage = page.next;
+      break;
+    }
+    if (initial && fetched.length >= READ_CAP) {
+      nextPage = page.next;
+      break;
+    }
+    if (api.remaining() <= 0) {
+      nextPage = page.next;
       break;
     }
     page = await api.notifications(page.next);
+    nextPage = page.next;
   }
-  fetched.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || String(b.id).localeCompare(String(a.id)));
-  const listable = cursor.floor ? fetched.filter((t) => t.updated_at >= cursor.floor!) : fetched;
-  if (listable.length > READ_CAP) more = true;
-  const listed = listable.slice(0, READ_CAP);
-  const items = listed.map((t) => threadItem(t, who));
+
+  fetched.sort((a, b) => comparePoints(pointOf(b), pointOf(a)));
+  if (initial) {
+    const listed = fetched.slice(0, READ_CAP);
+    const items = listed.map((t) => threadItem(t, who));
+    const next: GithubCursor = { initialized: true };
+    if (first.lastModified) next.lastModified = first.lastModified;
+    if (listed.length) {
+      next.newest = pointOf(listed[0]!);
+      if (nextPage || fetched.length > READ_CAP) {
+        next.floor = pointOf(listed[listed.length - 1]!);
+        items.push(overflowItem(next.floor, who));
+      }
+    }
+    return { items, cursor: next, pollInterval: first.pollInterval, notModified: false };
+  }
+
+  const coveredNewest = cursor.catchup?.newest;
+  const coveredThrough = cursor.catchup?.through;
+  const candidates = fetched.filter((t) => {
+    const point = pointOf(t);
+    if (!stop || comparePoints(point, stop) <= 0) return false;
+    if (!coveredNewest || !coveredThrough) return true;
+    return comparePoints(point, coveredNewest) > 0 || comparePoints(point, coveredThrough) < 0;
+  });
+  const items = candidates.map((t) => threadItem(t, who));
+  const newest = candidates.reduce<GithubCursorPoint | undefined>((value, t) => laterPoint(value, pointOf(t)), coveredNewest ?? cursor.newest);
+  const through = candidates.reduce<GithubCursorPoint | undefined>((value, t) => earlierPoint(value, pointOf(t)), coveredThrough);
   const next: GithubCursor = { ...cursor };
-  if (first.lastModified) next.lastModified = first.lastModified;
-  else delete next.lastModified;
-  const newest = fetched.reduce<string | undefined>((m, t) => later(m, t.updated_at), cursor.newest);
-  if (newest) next.newest = newest;
-  if (more && listed.length) {
-    const oldest = listed[listed.length - 1]!.updated_at;
-    items.push(overflowItem(oldest, who));
-    next.floor = later(cursor.floor, oldest);
+
+  if (complete) {
+    if (newest) next.newest = newest;
+    delete next.catchup;
+    if (first.lastModified) next.lastModified = first.lastModified;
+    else delete next.lastModified;
+  } else if (nextPage && stop && newest && through) {
+    next.catchup = { stop, newest, through, next: nextPage, lastModified: first.lastModified };
+    delete next.lastModified;
   }
   return { items, cursor: next, pollInterval: first.pollInterval, notModified: false };
 }

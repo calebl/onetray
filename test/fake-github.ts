@@ -113,7 +113,9 @@ export class FakeGithub {
       const all = url.searchParams.get("all") === "true";
       const per = Math.min(Number(url.searchParams.get("per_page") ?? "50"), 50);
       const n = Number(url.searchParams.get("page") ?? "1");
-      const list = this.list.filter((t) => all || t.unread !== false).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      const list = this.list
+        .filter((t) => all || t.unread !== false)
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || String(b.id).localeCompare(String(a.id)));
       const slice = list.slice((n - 1) * per, n * per);
       const headers = this.headers({ "last-modified": this.lastModified });
       if (n * per < list.length) {

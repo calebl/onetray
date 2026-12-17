@@ -35,7 +35,7 @@ export function driverFor(accountId: string): SourceDriver {
 
 export interface AccountWrite {
   label: string;
-  hookPath: string;
+  hookPath: string | null;
 }
 
 interface PendingSignIn {

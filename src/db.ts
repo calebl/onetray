@@ -64,7 +64,7 @@ export function accountId(userId: string, source: string, identityId: string): s
 export async function upsertAccount(
   db: D1Database,
   userId: string,
-  a: { id: string; source: string; identityId: string; identityName: string | null; identityEmail: string | null; label: string; hookPath: string },
+  a: { id: string; source: string; identityId: string; identityName: string | null; identityEmail: string | null; label: string; hookPath: string | null },
 ): Promise<void> {
   const now = nowIso();
   await db
@@ -73,7 +73,7 @@ export async function upsertAccount(
        VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?, ?)
        ON CONFLICT(id) DO UPDATE SET identity_name = excluded.identity_name, identity_email = excluded.identity_email,
          label = excluded.label, status = 'ok', status_detail = NULL, connected_at = excluded.connected_at,
-         disconnected_at = NULL, hook_path = COALESCE(accounts.hook_path, excluded.hook_path)`,
+         disconnected_at = NULL, hook_path = CASE WHEN accounts.source = 'basecamp' THEN COALESCE(accounts.hook_path, excluded.hook_path) ELSE NULL END`,
     )
     .bind(a.id, userId, a.source, a.identityId, a.identityName, a.identityEmail, a.label, now, a.hookPath)
     .run();

@@ -38,7 +38,7 @@ import {
   type MuteScope,
   type View,
 } from "./db";
-import type { ConnectInput } from "./driver";
+import { sourceOfAccount, type ConnectInput } from "./driver";
 import type { Env } from "./env";
 import { GithubApi } from "./github/api";
 import {
@@ -82,11 +82,10 @@ function page(title: string, body: string, status = 200): Response {
 }
 
 async function hooks(request: Request, env: Env, parts: string[]): Promise<Response> {
-  // /hooks/<source>/<account id>/<random path segment>; the source must be the account's own.
   const [source, accountId, secret] = parts;
-  if (parts.length !== 3 || request.method !== "POST" || !source || !accountId || !secret) return new Response("not found", { status: 404 });
+  if (parts.length !== 3 || request.method !== "POST" || source !== "basecamp" || !accountId || !secret) return new Response("not found", { status: 404 });
   const acct = await getAccountAnyUser(env.DB, accountId); // no viewer here: the account id already names its user
-  if (!acct || acct.source !== source || acct.status === "disconnected" || !acct.hook_path || !sameSecret(secret, acct.hook_path)) {
+  if (!acct || acct.source !== "basecamp" || acct.status === "disconnected" || !acct.hook_path || !sameSecret(secret, acct.hook_path)) {
     return new Response("not found", { status: 404 });
   }
   await pollerStub(env, accountId).wake(); // the payload is never read: Basecamp signs nothing, so a hook only says "look now"
@@ -202,7 +201,7 @@ async function connect(env: Env, who: Viewer, input: ConnectInput, label: string
   try {
     await stub.stageSignIn(input, attempt);
     accountSaved = true;
-    await stub.commitSignIn(attempt, { label, hookPath: randomToken() });
+    await stub.commitSignIn(attempt, { label, hookPath: sourceOfAccount(id) === "basecamp" ? randomToken() : null });
   } catch (e) {
     let ownsAttempt = false;
     try {

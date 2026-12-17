@@ -297,13 +297,14 @@ describe("the GitHub poller", () => {
 });
 
 describe("routes shared with Basecamp", () => {
-  it("offers no wake webhooks for GitHub, and a hook path only wakes an account of its own source", async () => {
+  it("offers no wake webhooks or hook secret for GitHub", async () => {
     await signIn();
     const res = await post(`/api/accounts/${ACCOUNT_ID}/webhooks`);
     expect(res.status).toBe(409);
-    const hook = (await env.DB.prepare("SELECT hook_path FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first<{ hook_path: string }>())!.hook_path;
-    expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/${hook}`, { method: "POST" })).status).toBe(404);
-    expect((await SELF.fetch(`${ORIGIN}/hooks/github/${ACCOUNT_ID}/wrong`, { method: "POST" })).status).toBe(404);
+    const row = await env.DB.prepare("SELECT hook_path FROM accounts WHERE id = ?").bind(ACCOUNT_ID).first<{ hook_path: string | null }>();
+    expect(row!.hook_path).toBeNull();
+    expect((await SELF.fetch(`${ORIGIN}/hooks/basecamp/${ACCOUNT_ID}/anything`, { method: "POST" })).status).toBe(404);
+    expect((await SELF.fetch(`${ORIGIN}/hooks/github/${ACCOUNT_ID}/anything`, { method: "POST" })).status).toBe(404);
   });
 
   it("refuses an unknown source's sign-in and settings routes", async () => {
