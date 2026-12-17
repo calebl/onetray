@@ -240,6 +240,18 @@ describe("the GitHub poller", () => {
     expect(rows.results.map((row) => row.external_key)).toEqual([`thread:1000:${at}`, `thread:10:${at}`]);
   });
 
+  it("imports every unread thread in a later 130-thread burst", async () => {
+    gh.threads = [thread(1, { at: "2026-12-16T10:00:00Z" })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    gh.threads = [...threads(130, "2026-12-16T14:00:00Z", 1000), thread(1, { at: "2026-12-16T10:00:00Z" })];
+    await intervalPassed();
+    await runDurableObjectAlarm(stub());
+    expect(await itemCount()).toBe(131);
+    const burst = await env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE created_at > ?").bind("2026-12-16T10:00:00Z").first<{ n: number }>();
+    expect(burst!.n).toBe(130);
+  });
+
   it("caps the first sync at the newest 100 with a handoff to GitHub", async () => {
     gh.threads = threads(120);
     await signIn();

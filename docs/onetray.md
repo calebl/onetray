@@ -78,7 +78,7 @@ when a thread or a read exceeds its cap. Every item carries:
 | `thread_key` | `<source>:<account>:<container>:<thread>`; used by "mute this thread" and by grouping |
 | `created_at` | the source's time; the list is ordered by it, oldest first, never by arrival |
 | `received_at` | when onetray stored it |
-| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<activity stamp>` for Basecamp; `thread:<thread id>:<updated_at>` (or `overflow:<updated_at>` for the read-cap handoff) for GitHub |
+| `external_key` | unique per account: `comment:<id>`, `line:<id>`, or `reading:<notification id>:<activity stamp>` for Basecamp; `thread:<thread id>:<updated_at>` (or `overflow:<updated_at>:<thread id>` for the read-cap handoff) for GitHub |
 | `state`, `outcome` | `open`, `deferred` (with `defer_until`) or `processed` with `done`, `dismissed`, `muted` or `skipped` |
 | `user_id` | the immutable owner of the row (`owner` for the current deployed owner); admitting another user needs a `users` row and Access policy, not a migration |
 

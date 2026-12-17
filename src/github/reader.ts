@@ -191,7 +191,7 @@ function overflowItem(oldestListed: GhThread, who: Reader): NewItem {
 const later = (a: string | undefined, b: string | undefined): string | undefined => (!a ? b : !b ? a : a >= b ? a : b);
 
 /**
- * One read of the owner's unread notifications. The first page is conditional on the last Last-Modified, so an
+ * One read of the owner's unread notifications. The first page is conditional on the saved validators, so an
  * unchanged inbox answers 304 and reads nothing more. The first read lists at most READ_CAP threads. Later reads
  * continue across polls when the request budget cannot reach the saved cursor in one pass.
  */
