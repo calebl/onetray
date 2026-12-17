@@ -255,17 +255,19 @@ threads, newest activity first, 50 to a page.
   inbox. Links never leave github.com.
 - **Container** is the repository's `owner/repo`; the **thread key** is
   `github:<login>:<owner/repo>:<thread id>`, with the login recorded at sign-in.
-- **Polling.** The first page is sent with `If-Modified-Since` (the last `Last-Modified`); an
-  unchanged inbox answers 304, reads nothing more and does not count against GitHub's rate limit.
+- **Polling.** The first page is sent with both saved validators, `If-Modified-Since`
+  (`Last-Modified`) and `If-None-Match` (`ETag`). An unchanged inbox can answer 304, reads nothing
+  more and does not count against GitHub's rate limit.
   A read waits at least `X-Poll-Interval` seconds after the last one, and never less than 30
   seconds; "Read now", a wake-up or the cron's repair that comes sooner makes no request and only
   re-arms the alarm. GitHub has no webhook for notifications, so polling is the only path.
 - **Read cap.** The first sync lists at most the newest 100 unread threads: past that, a visible
   “More unread on GitHub” handoff links to GitHub's inbox, and threads older than the handoff are
-  never listed later. Later changed polls read every activity newer than the saved cursor. A small
-  steady-state change takes one request; a larger burst follows pages within the read's request
-  budget, persists an activity boundary (`updated_at` and thread id), and resumes the same snapshot
-  on later polls until every newer thread has arrived.
+  never listed later. Later changed polls read every activity at or after the saved `updated_at`;
+  replaying that whole second prevents thread ids from being mistaken for activity order, and item
+  keys deduplicate what was already stored. A small steady-state change takes one request; a larger
+  burst follows pages within the read's request budget, persists its timestamp boundary, and resumes
+  the same snapshot on later polls until every newer thread has arrived.
 - **Snapshot boundary.** Like Basecamp, activity the owner reads on GitHub before onetray polls is
   never listed, and an item already in the tray stays open when its thread is read on GitHub.
 - **Clear imported history** works as it does for Basecamp: it moves the sign-in's Open items to
@@ -414,8 +416,8 @@ The poller's Durable Object storage (one per sign-in, named by the user-scoped a
 grant; for Basecamp, the seats (each Basecamp account with that user's person id there), the notification cursors
 and thread cursors per seat, the round-robin seat resume point, and each project's registered
 webhook id or polling-only classification; for GitHub, the login and user id recorded at sign-in,
-the last `Last-Modified`, the newest activity read, the first-sync handoff boundary, any unfinished
-paged catch-up boundary, and the earliest time the next read may call GitHub. One `AccountPoller` class serves every source: it picks the source's
+the last `Last-Modified` and `ETag`, the newest activity timestamp read, the first-sync handoff
+boundary, any unfinished paged catch-up boundary, and the earliest time the next read may call GitHub. One `AccountPoller` class serves every source: it picks the source's
 driver (grant refresh, identity check, read, limits) from the account id. If the account's user row
 is removed, the poller halts before refreshing or reading again.
 

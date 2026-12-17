@@ -61,22 +61,29 @@ export class FakeGithub {
   failStatus = 500;
   failHeaders: Record<string, string> = {};
   calls: string[] = [];
-  /** The If-Modified-Since each notifications call sent ("" when none). */
+  /** The conditional validators each notifications call sent ("" when absent). */
   conditional: string[] = [];
+  conditionalEtags: string[] = [];
   tokenCalls: URLSearchParams[] = [];
   private list: GhThread[] = [];
   private version = 0;
   lastModified = this.stamp();
+  etag = this.tag();
 
   private stamp(): string {
     return new Date(Date.UTC(2026, 11, 16, 9, 0, this.version)).toUTCString();
   }
 
-  /** Replace the inbox; the list's Last-Modified moves, as GitHub's does when anything changes. */
+  private tag(): string {
+    return `"notifications-${this.version}"`;
+  }
+
+  /** Replace the inbox; its validators move, as GitHub's do when anything changes. */
   set threads(list: GhThread[]) {
     this.list = list;
     this.version++;
     this.lastModified = this.stamp();
+    this.etag = this.tag();
   }
 
   get threads(): GhThread[] {
@@ -108,22 +115,18 @@ export class FakeGithub {
     if (path === "/user/emails") return Response.json(this.emails, { headers: this.headers() });
     if (path === "/notifications") {
       const since = req.headers.get("if-modified-since") ?? "";
+      const etag = req.headers.get("if-none-match") ?? "";
       this.conditional.push(since);
-      if (since && since === this.lastModified) return new Response(null, { status: 304, headers: this.headers({ "last-modified": this.lastModified }) });
+      this.conditionalEtags.push(etag);
+      if ((since && since === this.lastModified) || (etag && etag === this.etag)) {
+        return new Response(null, { status: 304, headers: this.headers({ "last-modified": this.lastModified, etag: this.etag }) });
+      }
       const all = url.searchParams.get("all") === "true";
       const per = Math.min(Number(url.searchParams.get("per_page") ?? "50"), 50);
       const n = Number(url.searchParams.get("page") ?? "1");
-      const list = this.list
-        .filter((t) => all || t.unread !== false)
-        .sort((a, b) => {
-          const byTime = b.updated_at.localeCompare(a.updated_at);
-          if (byTime) return byTime;
-          const left = BigInt(a.id);
-          const right = BigInt(b.id);
-          return right > left ? 1 : right < left ? -1 : 0;
-        });
+      const list = this.list.filter((t) => all || t.unread !== false).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
       const slice = list.slice((n - 1) * per, n * per);
-      const headers = this.headers({ "last-modified": this.lastModified });
+      const headers = this.headers({ "last-modified": this.lastModified, etag: this.etag });
       if (n * per < list.length) {
         const next = new URL(url);
         next.searchParams.set("page", String(n + 1));

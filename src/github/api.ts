@@ -28,10 +28,11 @@ export class GithubBudgetSpent extends Error {
 }
 
 export interface NotificationsPage {
-  /** True when GitHub answered 304 to If-Modified-Since: nothing changed, and it cost no rate limit. */
+  /** True when GitHub answered 304 to a conditional request: nothing changed, and it cost no rate limit. */
   notModified: boolean;
   threads: GhThread[];
   lastModified: string | null;
+  etag: string | null;
   /** X-Poll-Interval: the fewest seconds GitHub asks between polls. */
   pollInterval: number | null;
   next: string | null;
@@ -84,7 +85,7 @@ export class GithubApi {
         ...extra,
       },
     });
-    if (res.status === 304 && extra["if-modified-since"]) return res;
+    if (res.status === 304 && (extra["if-modified-since"] || extra["if-none-match"])) return res;
     if (!res.ok) {
       const after = retryAfter(res);
       const limited = res.status === 429 || (res.status === 403 && after !== null);
@@ -110,12 +111,17 @@ export class GithubApi {
     return this.json<GhEmail[]>(`${GITHUB_API}/user/emails?per_page=100`);
   }
 
-  /** One page of the unread notifications; `ifModifiedSince` makes it conditional (304 when unchanged). */
-  async notifications(url: string, ifModifiedSince?: string | null): Promise<NotificationsPage> {
-    const res = await this.get(url, ifModifiedSince ? { "if-modified-since": ifModifiedSince } : {});
+  /** One page of the unread notifications; validators make the first page conditional. */
+  async notifications(url: string, validators?: { lastModified?: string; etag?: string }): Promise<NotificationsPage> {
+    const res = await this.get(url, {
+      ...(validators?.lastModified ? { "if-modified-since": validators.lastModified } : {}),
+      ...(validators?.etag ? { "if-none-match": validators.etag } : {}),
+    });
     const interval = Number(res.headers.get("x-poll-interval"));
     const pollInterval = Number.isFinite(interval) && interval > 0 ? interval : null;
-    if (res.status === 304) return { notModified: true, threads: [], lastModified: ifModifiedSince ?? null, pollInterval, next: null };
+    const lastModified = res.headers.get("last-modified") ?? validators?.lastModified ?? null;
+    const etag = res.headers.get("etag") ?? validators?.etag ?? null;
+    if (res.status === 304) return { notModified: true, threads: [], lastModified, etag, pollInterval, next: null };
     let threads: GhThread[];
     try {
       threads = (await res.json()) as GhThread[];
@@ -126,6 +132,6 @@ export class GithubApi {
     const linked = nextLink(res.headers.get("link"));
     const next = linked ? new URL(linked, url).href : null;
     if (next && new URL(next).origin !== GITHUB_API) throw new GithubError("GET /notifications: pagination left api.github.com", 0);
-    return { notModified: false, threads, lastModified: res.headers.get("last-modified"), pollInterval, next };
+    return { notModified: false, threads, lastModified, etag, pollInterval, next };
   }
 }

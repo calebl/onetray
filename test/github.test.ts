@@ -199,13 +199,14 @@ describe("the GitHub poller", () => {
     expect((await alarmAt())! - second).toBeGreaterThanOrEqual(29_000);
   });
 
-  it("sends If-Modified-Since and adds nothing when GitHub answers 304", async () => {
+  it("sends both conditional validators and adds nothing when GitHub answers 304", async () => {
     gh.threads = [thread(1)];
     await signIn();
     await runDurableObjectAlarm(stub());
     await intervalPassed();
     await runDurableObjectAlarm(stub());
     expect(gh.conditional).toEqual(["", gh.lastModified]);
+    expect(gh.conditionalEtags).toEqual(["", gh.etag]);
     expect(await itemCount()).toBe(1);
     expect((await accountRow())!.status).toBe("ok");
   });
@@ -225,6 +226,18 @@ describe("the GitHub poller", () => {
     const open = ((await (await call("/api/items")).json()) as { items: Array<{ external_key: string; thread_key: string }> }).items;
     expect(open.map((i) => [i.external_key, i.thread_key])).toEqual([["thread:4:2026-12-16T12:00:00Z", `github:octo-owner:acme/widgets:4`]]);
     expect(await itemCount()).toBe(2);
+  });
+
+  it("deduplicates replayed cursor-second items without losing a lower-id thread", async () => {
+    const at = "2026-12-16T10:00:00Z";
+    gh.threads = [thread(1000, { at })];
+    await signIn();
+    await runDurableObjectAlarm(stub());
+    gh.threads = [thread(10, { at }), thread(1000, { at })];
+    await intervalPassed();
+    await runDurableObjectAlarm(stub());
+    const rows = await env.DB.prepare("SELECT external_key FROM items ORDER BY external_key").all<{ external_key: string }>();
+    expect(rows.results.map((row) => row.external_key)).toEqual([`thread:1000:${at}`, `thread:10:${at}`]);
   });
 
   it("caps the first sync at the newest 100 with a handoff to GitHub", async () => {

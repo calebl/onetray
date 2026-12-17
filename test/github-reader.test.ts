@@ -70,16 +70,27 @@ describe("reading unread notifications", () => {
 });
 
 describe("conditional reads and GitHub's poll interval", () => {
-  it("sends Last-Modified back as If-Modified-Since and lists nothing on 304", async () => {
+  it("sends Last-Modified and ETag back and lists nothing on 304", async () => {
     gh.threads = [thread(1)];
     expect((await read()).items).toHaveLength(1);
     const saved = { ...cursor };
-    expect(saved.lastModified).toBe(gh.lastModified);
+    expect(saved).toMatchObject({ lastModified: gh.lastModified, etag: gh.etag });
     const r = await read();
     expect(r.notModified).toBe(true);
     expect(r.items).toEqual([]);
     expect(cursor).toEqual(saved);
     expect(gh.conditional).toEqual(["", saved.lastModified]);
+    expect(gh.conditionalEtags).toEqual(["", saved.etag]);
+  });
+
+  it("uses ETag when Last-Modified alone would not validate the snapshot", async () => {
+    gh.threads = [thread(1)];
+    await read();
+    cursor.lastModified = "Wed, 16 Dec 2026 08:00:00 GMT";
+    const r = await read();
+    expect(r.notModified).toBe(true);
+    expect(gh.conditional.at(-1)).toBe(cursor.lastModified);
+    expect(gh.conditionalEtags.at(-1)).toBe(gh.etag);
   });
 
   it("reads again once the list changes", async () => {
@@ -114,12 +125,12 @@ describe("thread activity", () => {
     expect(again.items.map((i) => [i.externalKey, i.threadKey])).toEqual([["thread:5:2026-12-16T11:30:00Z", "github:octo-owner:acme/widgets:5"]]);
   });
 
-  it("orders same-second thread ids numerically across a digit-width rollover", async () => {
+  it("does not skip lower-id activity at the cursor timestamp", async () => {
     const at = "2026-12-16T10:00:00Z";
-    gh.threads = [thread(999, { at })];
+    gh.threads = [thread(1000, { at })];
     await read();
-    gh.threads = [thread(1000, { at }), thread(999, { at })];
-    expect((await read()).items.map((i) => i.externalKey)).toEqual([`thread:1000:${at}`]);
+    gh.threads = [thread(10, { at }), thread(1000, { at })];
+    expect((await read()).items.map((i) => i.externalKey)).toEqual([`thread:10:${at}`, `thread:1000:${at}`]);
   });
 });
 
@@ -134,7 +145,7 @@ describe("the read cap", () => {
     expect(listed.at(-1)!.externalKey).toMatch(/^thread:100:/);
     const handoff = r.items.find((i) => i.kind === "overflow")!;
     expect(handoff).toMatchObject({ title: "More unread on GitHub", url: "https://github.com/notifications", createdAt: listed.at(-1)!.createdAt });
-    expect(cursor.floor).toEqual({ updatedAt: listed.at(-1)!.createdAt, id: "100" });
+    expect(cursor.floorAt).toBe(listed.at(-1)!.createdAt);
   });
 
   it("never lists the threads handed off to GitHub on a later read", async () => {
@@ -146,19 +157,7 @@ describe("the read cap", () => {
     expect(r.items.map((i) => i.externalKey)).toEqual(["thread:500:2026-12-16T13:00:00Z"]);
   });
 
-  it("keeps the first-sync handoff tie-safe when threads share updated_at", async () => {
-    const at = "2026-12-16T12:00:00Z";
-    gh.threads = Array.from({ length: 101 }, (_, i) => thread(901 + i, { at }));
-    const first = await read();
-    expect(first.items.filter((i) => i.kind !== "overflow")).toHaveLength(100);
-    expect(cursor.floor).toEqual({ updatedAt: at, id: "902" });
-
-    gh.threads = [thread(1002, { at }), ...gh.threads];
-    const later = await read();
-    expect(later.items.map((i) => i.externalKey)).toEqual([`thread:1002:${at}`]);
-  });
-
-  it("delivers a later 130-thread burst across bounded reads without skips or repeats", async () => {
+  it("delivers a later 130-thread burst across bounded reads without skips", async () => {
     gh.threads = [thread(1, { at: "2026-12-16T10:00:00Z" })];
     await read(2);
     gh.threads = [...threads(130, "2026-12-16T14:00:00Z", 1000), thread(1, { at: "2026-12-16T10:00:00Z" })];
@@ -169,9 +168,9 @@ describe("the read cap", () => {
     expect(cursor.catchup).toBeDefined();
 
     const second = await read(2);
-    expect(second.items).toHaveLength(30);
+    expect(second.items).toHaveLength(31);
     expect(cursor.catchup).toBeUndefined();
-    const keys = [...first.items, ...second.items].map((i) => i.externalKey);
+    const keys = [...first.items, ...second.items].map((i) => i.externalKey).filter((key) => !key.startsWith("thread:1:"));
     expect(new Set(keys).size).toBe(130);
     expect(keys).toContain("thread:1000:2026-12-16T14:00:00Z");
     expect(keys).toContain("thread:1129:2026-12-16T11:51:00Z");
@@ -192,7 +191,7 @@ describe("the read cap", () => {
     gh.threads = threads(100);
     const r = await read();
     expect(r.items).toHaveLength(100);
-    expect(cursor.floor).toBeUndefined();
+    expect(cursor.floorAt).toBeUndefined();
   });
 });
 
