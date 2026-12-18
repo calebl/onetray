@@ -2,6 +2,7 @@
   "name": "onetray",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "description": "One person's single tray for every notification from every account they add.",
   "type": "module",
   "engines": {
