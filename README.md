@@ -28,3 +28,7 @@ npm run check   # typecheck + tests
 npm run coverage  # tests with Istanbul coverage summaries
 npm run dev     # local, see docs/deploy.md
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
