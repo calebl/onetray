@@ -1,0 +1,165 @@
+name: Deploy
+
+# Deploys main to Cloudflare after CI passes on a push to main (see docs/deploy.md, "Deploy on merge").
+# workflow_dispatch redeploys the current tip of main by hand.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, and never cancel one mid-flight (a half-applied migration or upload is worse than waiting).
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy
+    # Only CI runs for a push to main in this repository, and only when they passed. A manual run must target main.
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_branch == 'main'
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://onetray.app
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Check Cloudflare credentials are configured
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$missing" ]; then
+            echo "::error title=Deploy not configured::Missing on the 'production' environment:$missing. See docs/deploy.md, 'Deploy on merge: one-time setup'."
+            exit 1
+          fi
+          echo "Cloudflare credentials are set."
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+
+      # CI runs can finish out of order. Deploying an older commit after a newer one would roll production back, so
+      # only the commit that is still the tip of main deploys; the newer commit's own CI run deploys it.
+      - name: Check this commit is still the tip of main
+        id: tip
+        run: |
+          tip="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$tip" = "$DEPLOY_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+            echo "Deploying $DEPLOY_SHA (tip of main)."
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Deploy skipped::$DEPLOY_SHA is no longer the tip of main ($tip); the newer commit deploys after its own CI run."
+          fi
+
+      - if: steps.tip.outputs.current == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - if: steps.tip.outputs.current == 'true'
+        run: npm ci
+
+      # Infrastructure secrets survive deploys; a Worker without them fails closed (docs/deploy.md). Only names are
+      # read, and only missing names are printed.
+      - name: Check Worker secrets exist
+        if: steps.tip.outputs.current == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          names="$(npx wrangler secret list --format json | jq -r '.[].name')"
+          missing=""
+          for want in OWNER_EMAIL ACCESS_AUD TOKEN_KEY; do
+            printf '%s\n' "$names" | grep -qx "$want" || missing="$missing $want"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=Worker secrets missing::Set with 'wrangler secret put' before deploying:$missing (docs/deploy.md, 'Commands')."
+            exit 1
+          fi
+          echo "OWNER_EMAIL, ACCESS_AUD and TOKEN_KEY are set."
+
+      # The repository is public: never export the database or upload query output. D1 Time Travel keeps 30 days of
+      # history; this bookmark (not sensitive) is the restore point from just before this deploy's migrations.
+      - name: Record D1 Time Travel bookmark
+        if: steps.tip.outputs.current == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          bookmark="$(npx wrangler d1 time-travel info onetray --json | jq -r '.bookmark // empty')"
+          if [ -z "$bookmark" ]; then
+            echo "::error title=No restore point::Could not read the D1 Time Travel bookmark; not migrating without one."
+            exit 1
+          fi
+          echo "D1 bookmark before migrations: $bookmark"
+          echo "Restore with: npx wrangler d1 time-travel restore onetray --bookmark=$bookmark"
+          {
+            echo "## Deploy $DEPLOY_SHA"
+            echo ""
+            echo "D1 Time Travel bookmark before migrations: \`$bookmark\`"
+            echo ""
+            echo "Restore: \`npx wrangler d1 time-travel restore onetray --bookmark=$bookmark\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Schema changes first, before deploying code that needs them.
+      - name: Apply D1 migrations
+        if: steps.tip.outputs.current == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply onetray --remote
+
+      - name: Deploy Worker
+        if: steps.tip.outputs.current == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      # No secret needed: a signed-out request to / must get the Access login redirect, and /cli (Access bypass) must
+      # be answered by the Worker itself with a JSON 401. Retries cover edge propagation right after the deploy.
+      - name: Smoke check onetray.app
+        if: steps.tip.outputs.current == 'true'
+        run: |
+          check() {
+            root_status="$(curl -sS -o /dev/null -w '%{http_code}' https://onetray.app/)" || return 1
+            root_location="$(curl -sS -o /dev/null -w '%{redirect_url}' https://onetray.app/)" || return 1
+            root_host="$(printf '%s' "$root_location" | sed -E 's#^https://([^/]+)/.*#\1#')"
+            echo "GET / -> $root_status (redirect host: ${root_host:-none})"
+            [ "$root_status" = "302" ] || return 1
+            case "$root_host" in *.cloudflareaccess.com) ;; *) return 1 ;; esac
+
+            cli_body="$(curl -sS -o - -w '\n%{http_code}' https://onetray.app/cli/v1/whoami)" || return 1
+            cli_status="$(printf '%s' "$cli_body" | tail -n1)"
+            cli_error="$(printf '%s' "$cli_body" | sed '$d' | jq -r '.error // empty' 2>/dev/null || true)"
+            echo "GET /cli/v1/whoami -> $cli_status (error: ${cli_error:-none})"
+            [ "$cli_status" = "401" ] && [ "$cli_error" = "invalid_token" ]
+          }
+          for attempt in 1 2 3 4 5 6; do
+            if check; then
+              echo "Smoke check passed."
+              exit 0
+            fi
+            echo "Attempt $attempt failed; retrying in 10s."
+            sleep 10
+          done
+          echo "::error title=Smoke check failed::onetray.app did not answer as expected after the deploy. Roll back with 'npx wrangler rollback' (docs/deploy.md)."
+          exit 1
