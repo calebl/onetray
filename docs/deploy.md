@@ -40,8 +40,77 @@ ledger history remain in D1.
 Platform OAuth apps and agent seats are **not** Worker secrets: the owner enters them on the
 Accounts page (see [onetray.md](onetray.md), "Setup without environment variables").
 
+## Deploy on merge
+
+Every push to `main` deploys itself: when the `CI` workflow passes on that push,
+`.github/workflows/deploy.yml` runs in the `production` GitHub environment and, for that exact
+commit:
+
+1. fails at once, naming what is missing, if `CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_ACCOUNT_ID` is
+   not set (nothing is skipped silently);
+2. skips with a notice if a newer commit has already reached `main` (that commit's own CI run
+   deploys it, so a slow run never rolls production back);
+3. checks the Worker secrets `OWNER_EMAIL`, `ACCESS_AUD` and `TOKEN_KEY` exist (names only);
+4. records the D1 Time Travel bookmark from just before migrating, in the job log and the run
+   summary;
+5. applies remote D1 migrations, then runs `wrangler deploy` with the Wrangler version pinned in
+   `package-lock.json`;
+6. smoke checks `onetray.app` with no secret: a signed-out `GET /` must be a 302 to the
+   `cloudflareaccess.com` login, and `GET /cli/v1/whoami` must be the Worker's JSON 401
+   `invalid_token` (proving the `/cli` bypass reaches the Worker). The job fails otherwise.
+
+Deploys never overlap and an in-progress deploy is never cancelled. To redeploy the tip of `main`
+by hand, run the workflow from Actions, Deploy, "Run workflow" (branch `main`).
+
+The repository is public, so the workflow never exports the database, uploads an artifact, or
+prints query output. The pre-migration restore point is the Time Travel bookmark instead (D1
+keeps 30 days of history). To restore it, copy the bookmark from the failed run's summary and run
+(with a token that has D1 Edit; see "Commands" below for how the hand-run commands get one):
+
+```sh
+npx wrangler d1 time-travel restore onetray --bookmark=<bookmark from the run summary>
+```
+
+A restore overwrites everything written after the bookmark, and rolling back code
+(`npx wrangler rollback`) does not undo a migration, so restore only when a migration itself
+went wrong.
+
+### Deploy on merge: one-time setup (owner)
+
+Until this is done every deploy run fails at its first step with "Deploy not configured".
+
+1. In the Cloudflare dashboard: My Profile, API Tokens, Create Token, Create Custom Token. Name it
+   `onetray GitHub deploy` and give it exactly these permissions:
+
+   | Scope | Permission | Access | Why |
+   | --- | --- | --- | --- |
+   | Account | Workers Scripts | Edit | upload the Worker and its assets, cron trigger, Durable Object and rate limiting bindings; list secret names; `wrangler rollback` |
+   | Account | D1 | Edit | Time Travel bookmark and remote migrations |
+   | Zone | Workers Routes | Edit | the `onetray.app` custom domain: every non-interactive `wrangler deploy` re-submits it, and Cloudflare requires Workers Routes write on the zone to set a custom domain |
+
+   Account Resources: Include, the onetray account only. Zone Resources: Include, Specific zone,
+   `onetray.app`. No DNS permission is needed (Cloudflare manages the custom domain's DNS record
+   and certificate itself), nor Zone Read (Wrangler 4.168 does not look up zones for a
+   custom-domain-only config), nor any User permission (the account ID is supplied). Leave Client
+   IP Address Filtering empty (GitHub's runners have no fixed address); a TTL is optional, but an
+   expired token fails deploys until it is replaced. Create the token and copy it once.
+2. Copy the Account ID from the dashboard (Workers & Pages overview, right-hand column).
+3. In GitHub: the repository's Settings, Environments, New environment, name `production`.
+   Under Environment secrets, add `CLOUDFLARE_API_TOKEN` (the token) and `CLOUDFLARE_ACCOUNT_ID`
+   (the account ID; an environment variable of the same name also works, since it is not secret).
+   Leave Deployment branches as is or limit it to `main`; required reviewers can be added later
+   to gate each deploy.
+4. Run Actions, Deploy, "Run workflow" on `main` once to confirm it deploys and the smoke check
+   passes.
+
+Worker secrets (`OWNER_EMAIL`, `ACCESS_AUD`, `TOKEN_KEY`) are still set by hand, once, with the
+commands below; the workflow only checks that they exist.
+
 ## Commands
 
+These are the hand-run path: the one-time Worker secrets, and a fallback deploy if the workflow
+cannot run (for example while its token is missing or revoked). Before a hand-run migration,
+record the current bookmark with `npx wrangler d1 time-travel info onetray` (same token prefix).
 Every command takes the Cloudflare API token from the owner's 1Password vault for that
 command only; it is never printed, logged or written to a file:
 
