@@ -207,7 +207,7 @@ function devicePage(title: string, body: string, status = 200): Response {
         // The Approve button must never sit under another site's frame or post anywhere else.
         "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         "x-frame-options": "DENY",
-        "referrer-policy": "no-referrer",
+        "referrer-policy": "same-origin",
       },
     },
   );
