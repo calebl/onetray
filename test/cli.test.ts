@@ -216,6 +216,10 @@ describe("the device login", () => {
     const form = await browser(A.email, "/device");
     expect(form.status).toBe(200);
     expect(form.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    // A browser posts the same-origin Approve form with its real Origin only if the page's policy allows it;
+    // under no-referrer it sends `Origin: null` and the anti-forgery check refuses the approval.
+    expect(form.headers.get("referrer-policy")).not.toBe("no-referrer");
+    expect(form.headers.get("referrer-policy")).toBe("same-origin");
     expect(await form.text()).toContain("Enter the code your terminal shows");
     const details = await browser(A.email, `/device?code=${started.user_code.toLowerCase().replace("-", " ")}`);
     expect(details.status).toBe(200);
