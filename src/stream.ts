@@ -29,7 +29,7 @@ export const MAX_CONSUMERS = 20;
 const ITEM_COLUMNS = [
   "id", "source", "account_id", "account_label", "external_key", "kind", "kind_label", "author_id", "author_name", "author_email",
   "author_role", "title", "text", "text_is_excerpt", "url", "container_id", "container_name", "thread_key", "created_at", "received_at",
-  "state", "outcome", "defer_until", "processed_at",
+  "state", "outcome", "defer_until", "processed_at", "text_purged_at",
 ] as const;
 
 export type StreamItem = Omit<Pick<ItemRow, (typeof ITEM_COLUMNS)[number]>, "text_is_excerpt"> & { text_is_excerpt: boolean };

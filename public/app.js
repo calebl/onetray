@@ -120,7 +120,7 @@ function rowFor(it, i) {
     who,
     el("time", { class: "when", datetime: it.created_at, title: formatDate(it.created_at) }, when(it.created_at)),
     el("span", { class: "title" }, it.title, it.text && it.text !== it.title ? el("span", { class: "excerpt" }, ` — ${it.text.replace(/\s+/g, " ").slice(0, 160)}`) : null,
-      it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
+      it.text && it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
     state.view === "processed" ? el("span", { class: "outcome" }, `${OUTCOME[it.outcome] || it.outcome} · ${it.processed_at ? formatDate(it.processed_at) : ""}`) : null,
     state.view === "deferred" && it.defer_until ? el("span", { class: "outcome" }, `Until ${formatDate(it.defer_until)}`) : null,
   );
@@ -161,7 +161,9 @@ function bodyFor(it) {
     it.container_id ? el("button", { disabled: pending, onclick: () => muteItem(it, "container") }, `Everything in ${it.container_name || "this project"}`) : null,
   );
   const body = el("div", { class: "body" },
-    el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
+    it.text_purged_at
+      ? el("p", { class: "text" }, it.title, el("span", { class: "words-removed" }, " Its words were removed after it was processed."))
+      : el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
     el("div", { class: "where" }, `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}${it.container_name ? ` · ${it.container_name}` : ""} · ${formatDate(it.created_at)}`),
     el("div", { class: "actions" }, acts),
     deferMenu,

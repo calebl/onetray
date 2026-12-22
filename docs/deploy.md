@@ -64,7 +64,7 @@ by hand, run the workflow from Actions, Deploy, "Run workflow" (branch `main`).
 
 The repository is public, so the workflow never exports the database, uploads an artifact, or
 prints query output. The pre-migration restore point is the Time Travel bookmark instead (D1
-keeps 30 days of history). To restore it, copy the bookmark from the failed run's summary and run
+keeps 7 days of history on Workers Free, 30 on Workers Paid). To restore it, copy the bookmark from the failed run's summary and run
 (with a token that has D1 Edit; see "Commands" below for how the hand-run commands get one):
 
 ```sh

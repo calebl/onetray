@@ -30,6 +30,7 @@ import {
   markDone,
   mute,
   newOAuthState,
+  purgeExpiredTextAllUsers,
   reopenDueAllUsers,
   restoreAccount,
   takeOAuthState,
@@ -433,6 +434,13 @@ export default {
   async scheduled(_event: ScheduledController, env: Env): Promise<void> {
     const reopened = await reopenDueAllUsers(env.DB);
     if (reopened) console.log(`cron: ${reopened} deferred item(s) reopened`);
+    try {
+      const purged = await purgeExpiredTextAllUsers(env.DB);
+      if (purged) console.log(`cron: ${purged} processed item(s) had their words removed`);
+    } catch (e) {
+      // The account repair below must still run.
+      console.log(`cron: removing old words failed: ${(e as Error).message}`);
+    }
     for (const a of await listAccountsAllUsers(env.DB)) {
       if (a.status === "disconnected") continue;
       try {

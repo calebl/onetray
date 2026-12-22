@@ -73,6 +73,7 @@ when a thread or a read exceeds its cap. Every item carries:
 | `kind`, `kind_label` | what happened, in words: `mention` "mentioned you", `comment` "commented", `chat` "wrote in chat", `ping` "wrote in a Ping", `assignment` "assigned you", `completion` "completed", `checkin` "asked you (check-in)", and the notification kinds below |
 | `author_*` | who: id, name, email, and `author_role`: `agent` (a listed agent seat), `client` (the source says they are outside the team), `team`, or `unknown` |
 | `title`, `text`, `text_is_excerpt` | one line and text rendered as text, never HTML; comments and chat lines carry full text, while notification-level items (every GitHub item) carry an excerpt and set `text_is_excerpt` |
+| `text_purged_at` | when the words were removed (see "How long the words are kept"); null while the item still has them |
 | `url` | the deep link back to where it lives |
 | `container_id`, `container_name` | the project, or the GitHub repository's `owner/repo` (later a channel, a mail label) |
 | `thread_key` | `<source>:<account>:<container>:<thread>`; used by "mute this thread" and by grouping |
@@ -86,6 +87,22 @@ The screen shows one list with Open, Deferred and Processed, a source filter, an
 for older rows. Load more omits rows already on screen; if items change while paging, switching
 views refreshes from the first page. The row shows the source mark, who, what, when and one line;
 expanding it shows the text, with notification excerpts visibly marked, where it came from, and the verbs.
+An item whose words were removed shows its title and its link, with one line saying its words were removed.
+
+### How long the words are kept
+
+An item keeps its `text` only while it is Open or Deferred and for 14 days after it is processed
+(`TEXT_RETENTION_DAYS` in `src/db.ts`); this holds for every source. The pass on the 5-minute cron then sets
+`text` to an empty string and stamps `text_purged_at` on each item processed more than 14 days ago, and
+deletes the `links` rows drawn from the words, keeping the item's own link and the references it yields.
+Items already processed are covered too, a bounded number per run, the rest on the following runs. Titles, authors, containers, the ledger and mute rules are left alone.
+
+- Undo within the 14 days keeps the words. After they are removed, Undo reopens the item without them,
+  and the 14 days start again only when it is processed again.
+- An item its source reopens after its words were removed, including after Clear imported history, gets
+  its words back from that read, and its links with them. A reopen that lands in a mute rule stays blank.
+- This is a limit on what onetray keeps, not a wipe: D1 Time Travel keeps earlier database states for
+  7 days on the Workers Free plan this deployment uses (30 days on Workers Paid), so a removed text can be read from a restore point for that long.
 
 ## Verbs and the ledger
 
@@ -345,7 +362,8 @@ events after the cursor, oldest first: `{"events": [{"seq", "event", "via", "at"
   or `reopened` with `via: source`. A line a mute rule covers names that rule and is never
   streamed, and the user's own verbs are never streamed. Which lines are events is fixed when each
   line is written, so a replayed range selects the same ledger events. `item` is the item as it is
-  now, including its stored text and `text_is_excerpt` provenance.
+  now, including its stored text, `text_is_excerpt` provenance and `text_purged_at`. An item processed more than
+  14 days ago arrives with `text` empty and `text_purged_at` set.
 - The cursor is the ledger id (`seq`). D1 commits one write at a time, so ids appear in order: a
   reader that sees line N has seen every line before it. Each read stops at the user's newest
   ledger line at that moment (`head`). `next` is where the following read starts: the last
@@ -376,14 +394,14 @@ bodies to 1024 bytes. Over a rate limit: 429 with `Retry-After: 60`; over the bo
 
 ## Storage
 
-D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
+D1 (`migrations/0001_init.sql` through `0007_item_text_purged_at.sql`):
 
 - `users`: one immutable id and Access email per admitted user; ids never contain `~` because it
   separates the user from the rest of an account id, and the owner row is bootstrapped as `owner`.
 - `accounts`: one row per connected sign-in, keyed as `<user_id>~<source>-<identity id>`, with
   its status (`ok`, `reauth`, `error`, `disconnected`), the cause in one line, the last good
   read, and the webhook path. No token.
-- `items` and `ledger`: as above.
+- `items` and `ledger`: as above; an item's `text` is blanked 14 days after it is processed ("How long the words are kept"), while the ledger keeps its lines.
 - `rules`: mute rules, made from an item, with `active` and `ended_at`.
 - Grouping inputs, filled from the first item so grouping later needs no re-import: `links`
   (every URL in the text and the item's own link, normalised to host and path, plus references
@@ -411,6 +429,7 @@ D1 (`migrations/0001_init.sql` through `0006_cli_sign_ins.sql`):
   `ledger (user_id, id)` index for the stream. It also names the mute rule on the `received` line
   of each earlier arrival that rule skipped (the `skipped` line written right after it in the same
   transaction), so the stream leaves those arrivals out.
+- `0007_item_text_purged_at.sql` adds `items.text_purged_at`, which the retention pass stamps.
 
 The poller's Durable Object storage (one per sign-in, named by the user-scoped account id): the sealed
 grant; for Basecamp, the seats (each Basecamp account with that user's person id there), the notification cursors

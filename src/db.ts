@@ -54,6 +54,7 @@ export interface ItemRow {
   outcome: string | null;
   defer_until: string | null;
   processed_at: string | null;
+  text_purged_at: string | null;
 }
 
 export function accountId(userId: string, source: string, identityId: string): string {
@@ -211,10 +212,13 @@ export async function insertItems(db: D1Database, userId: string, accountId: str
             .prepare(
               `UPDATE items SET state = CASE WHEN ${ruleId} IS NULL THEN 'open' ELSE 'processed' END,
                  outcome = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE 'skipped' END,
-                 defer_until = NULL, processed_at = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE ? END
+                 defer_until = NULL, processed_at = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE ? END,
+                 text = CASE WHEN ${ruleId} IS NULL AND text_purged_at IS NOT NULL THEN ? ELSE text END,
+                 text_is_excerpt = CASE WHEN ${ruleId} IS NULL AND text_purged_at IS NOT NULL THEN ? ELSE text_is_excerpt END,
+                 text_purged_at = CASE WHEN ${ruleId} IS NULL THEN NULL ELSE text_purged_at END
                WHERE account_id = ? AND external_key = ? RETURNING outcome`,
             )
-            .bind(...ruleBinds, ...ruleBinds, ...ruleBinds, now, accountId, it.externalKey),
+            .bind(...ruleBinds, ...ruleBinds, ...ruleBinds, now, ...ruleBinds, it.text, ...ruleBinds, it.textIsExcerpt ? 1 : 0, ...ruleBinds, accountId, it.externalKey),
           db
             .prepare(`INSERT INTO ledger (user_id, item_id, event, via, at) SELECT ?, ${idOf}, 'reopened', 'source', ? WHERE ${ruleId} IS NULL`)
             .bind(userId, accountId, it.externalKey, now, ...ruleBinds),
@@ -225,6 +229,14 @@ export async function insertItems(db: D1Database, userId: string, accountId: str
             )
             .bind(userId, accountId, it.externalKey, now, ...ruleBinds),
         );
+        // The words come back with the reopen, so the links drawn from them do too; a no-op for an item that kept its words.
+        for (const l of extractLinks(it.text, it.url)) {
+          stmts.push(
+            db
+              .prepare(`INSERT OR IGNORE INTO links (item_id, kind, value, user_id) SELECT id, ?, ?, ? FROM items WHERE account_id = ? AND external_key = ? AND text_purged_at IS NULL`)
+              .bind(l.kind, l.value, userId, accountId, it.externalKey),
+          );
+        }
       }
       if (it.kind === "mention" && had.kind !== "mention") {
         stmts.push(
@@ -530,4 +542,53 @@ export async function takeOAuthState(db: D1Database, userId: string, source: str
     .bind(state, source, userId)
     .first<{ created_at: string }>();
   return !!row && Date.now() - Date.parse(row.created_at) < 10 * 60 * 1000;
+}
+
+/** How long a processed item keeps its message words before the cron blanks them. */
+export const TEXT_RETENTION_DAYS = 14;
+const TEXT_RETENTION_MS = TEXT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const PURGE_CHUNK = 25;
+/** Each chunk costs two D1 queries and a Worker invocation on the free plan gets 50, so a run leaves the rest for the next one. */
+const PURGE_MAX_CHUNKS = 10;
+
+/**
+ * The cron's retention pass, for every user at once: an item processed more than TEXT_RETENTION_DAYS ago
+ * has its words set to '' and `text_purged_at` stamped, and the links drawn from those words are deleted
+ * (the item's own link stays, with the references it yields). Titles, authors, containers, the ledger and mute
+ * rules are left alone. Each chunk is one transaction; a call blanks at most PURGE_MAX_CHUNKS chunks, so a large
+ * backlog (the first run, or a big Clear imported history coming due together) clears over successive cron runs.
+ * The deletes are guarded by this call's stamp, so an item Undone between the read and the write keeps its words and links. Returns how many items were blanked.
+ */
+export async function purgeExpiredTextAllUsers(db: D1Database, now = nowIso()): Promise<number> {
+  const cutoff = new Date(Date.parse(now) - TEXT_RETENTION_MS).toISOString();
+  let total = 0;
+  for (let chunk = 0; chunk < PURGE_MAX_CHUNKS; chunk++) {
+    const due = await db
+      .prepare("SELECT id, url FROM items WHERE state = 'processed' AND processed_at < ? AND text_purged_at IS NULL ORDER BY id LIMIT ?")
+      .bind(cutoff, PURGE_CHUNK)
+      .all<{ id: number; url: string | null }>();
+    if (due.results.length === 0) return total;
+    const stmts: D1PreparedStatement[] = [];
+    for (const row of due.results) {
+      const own = extractLinks("", row.url);
+      stmts.push(
+        db
+          .prepare("UPDATE items SET text = '', text_purged_at = ? WHERE id = ? AND state = 'processed' AND processed_at < ? AND text_purged_at IS NULL")
+          .bind(now, row.id, cutoff),
+        db
+          .prepare(
+            `DELETE FROM links WHERE item_id = ? AND EXISTS (SELECT 1 FROM items WHERE id = ? AND text_purged_at = ?)
+             ${own.length ? `AND (kind, value) NOT IN (VALUES ${own.map(() => "(?, ?)").join(", ")})` : ""}`,
+          )
+          .bind(row.id, row.id, now, ...own.flatMap((l) => [l.kind, l.value])),
+      );
+    }
+    const res = await db.batch(stmts);
+    let changed = 0;
+    for (let i = 0; i < res.length; i += 2) changed += res[i]?.meta.changes ?? 0;
+    total += changed;
+    // A chunk that blanked nothing would be read again forever.
+    if (changed === 0) return total;
+  }
+  return total;
 }
