@@ -1,4 +1,5 @@
 /** The tray's storage contract (docs/onetray.md "Items and the ledger"): no duplicates, append-only ledger, verbs. */
+import { createScheduledController } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -13,11 +14,14 @@ import {
   listItems,
   markDone,
   mute,
+  purgeExpiredTextAllUsers,
   reopenDueAllUsers,
   undo,
   upsertAccount,
 } from "../src/db";
+import worker from "../src/index";
 import type { NewItem } from "../src/items";
+import { readEvents } from "../src/stream";
 import { bootstrapOwner, isUserId, newUserId, userByEmail, userEmail, userOfAccount } from "../src/users";
 import { nowIso } from "../src/util";
 import { resetDb } from "./reset";
@@ -371,5 +375,125 @@ describe("verbs", () => {
     await insertItems(env.DB, U, GH_ACCT, "github", [item("github:1", { accountLabel: "calebl" })]);
     expect((await listItems(env.DB, U, { view: "open", source: "basecamp" })).map((row) => row.external_key)).toEqual(["a", "b"]);
     expect((await listItems(env.DB, U, { view: "open", source: "github" })).map((row) => row.external_key)).toEqual(["github:1"]);
+  });
+});
+
+// Intent: ONE-2's decision: an item keeps its message words only while open or deferred and for 14 days after it is processed.
+describe("text retention", () => {
+  const DONE_AT = "2026-12-01T12:00:00.000Z";
+  const DAY = 24 * 60 * 60 * 1000;
+  const after = (ms: number) => new Date(Date.parse(DONE_AT) + ms).toISOString();
+  const row = async (key: string) =>
+    (await env.DB.prepare("SELECT text, text_is_excerpt, text_purged_at, state FROM items WHERE external_key = ?").bind(key).first<{ text: string; text_is_excerpt: number; text_purged_at: string | null; state: string }>())!;
+  const linkKinds = async (key: string) =>
+    (await env.DB.prepare("SELECT kind, value FROM links WHERE item_id = ? ORDER BY kind, value").bind(await idOf(key)).all()).results;
+
+  beforeEach(async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("a")]);
+  });
+
+  it("blanks the words only once an item has been processed for more than 14 days", async () => {
+    await markDone(env.DB, U, await idOf("a"), "tray", DONE_AT);
+    expect(await purgeExpiredTextAllUsers(env.DB, after(14 * DAY))).toBe(0);
+    expect((await row("a")).text).toContain("github.com/acme/site/pull/12");
+    expect(await purgeExpiredTextAllUsers(env.DB, after(14 * DAY + 1))).toBe(1);
+    expect(await row("a")).toMatchObject({ text: "", text_purged_at: after(14 * DAY + 1), state: "processed" });
+    expect(await purgeExpiredTextAllUsers(env.DB, after(30 * DAY))).toBe(0);
+    expect((await row("a")).text_purged_at).toBe(after(14 * DAY + 1));
+  });
+
+  it("never blanks an item that is open or deferred, however old", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("later", { threadKey: "basecamp:1:5:99" })]);
+    await defer(env.DB, U, await idOf("later"), after(60 * DAY), DONE_AT);
+    expect(await purgeExpiredTextAllUsers(env.DB, after(40 * DAY))).toBe(0);
+    expect((await row("a")).text).not.toBe("");
+    expect((await row("later")).text).not.toBe("");
+  });
+
+  it("covers every item already processed on the first run, in more than one chunk, on every source", async () => {
+    const many = Array.from({ length: 60 }, (_, n) => item(`old:${n}`, { threadKey: `basecamp:1:5:${n}` }));
+    await insertItems(env.DB, U, ACCT, "basecamp", many);
+    await upsertAccount(env.DB, U, { id: GH_ACCT, source: "github", identityId: "owner", identityName: "Owner", identityEmail: null, label: "owner", hookPath: null });
+    await insertItems(env.DB, U, GH_ACCT, "github", [item("thread:1:x", { text: "Review requested on acme/site#13", textIsExcerpt: true, url: "https://github.com/acme/site/pull/13", threadKey: "github:o:acme/site:1" })]);
+    await env.DB.prepare("UPDATE items SET state = 'processed', outcome = 'done', processed_at = ?").bind(DONE_AT).run();
+    expect(await purgeExpiredTextAllUsers(env.DB, after(15 * DAY))).toBe(62);
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE text <> '' OR text_purged_at IS NULL").first<{ n: number }>();
+    expect(left!.n).toBe(0);
+  });
+
+  it("deletes the links drawn from the words and keeps the item's own link", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("b", { url: "https://github.com/acme/site/pull/12", threadKey: "basecamp:1:5:98" })]);
+    expect((await linkKinds("a")).length).toBe(6);
+    await markDone(env.DB, U, await idOf("a"), "tray", DONE_AT);
+    await markDone(env.DB, U, await idOf("b"), "tray", DONE_AT);
+    await purgeExpiredTextAllUsers(env.DB, after(15 * DAY));
+    expect(await linkKinds("a")).toEqual([
+      { kind: "basecamp-recording", value: "20" },
+      { kind: "basecamp-recording", value: "21" },
+      { kind: "url", value: "3.basecamp.com/1/buckets/5/todos/20" },
+    ]);
+    expect(await linkKinds("b")).toEqual([
+      { kind: "github-ref", value: "acme/site#12" },
+      { kind: "url", value: "github.com/acme/site/pull/12" },
+    ]);
+  });
+
+  it("keeps the words when Undo comes inside 14 days, and reopens without them after", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("b", { threadKey: "basecamp:1:5:98" })]);
+    const a = await idOf("a");
+    const b = await idOf("b");
+    await markDone(env.DB, U, a, "tray", DONE_AT);
+    await markDone(env.DB, U, b, "tray", DONE_AT);
+    await undo(env.DB, U, a, after(10 * DAY));
+    expect(await purgeExpiredTextAllUsers(env.DB, after(15 * DAY))).toBe(1);
+    expect(await row("a")).toMatchObject({ state: "open", text_purged_at: null });
+    expect((await row("a")).text).toContain("acme/site#13");
+    await undo(env.DB, U, b, after(16 * DAY));
+    expect(await row("b")).toMatchObject({ state: "open", text: "" });
+    expect((await row("b")).text_purged_at).not.toBeNull();
+    // Open, it is not blanked again; once processed again it waits another 14 days from then.
+    expect(await purgeExpiredTextAllUsers(env.DB, after(60 * DAY))).toBe(0);
+    await markDone(env.DB, U, a, "tray", after(60 * DAY));
+    expect(await purgeExpiredTextAllUsers(env.DB, after(70 * DAY))).toBe(0);
+    expect(await purgeExpiredTextAllUsers(env.DB, after(75 * DAY))).toBe(1);
+  });
+
+  it("gives the words back to an item its source reopens after Clear imported history, with its links", async () => {
+    await clearImportedHistoryItems(env.DB, U, ACCT, DONE_AT);
+    await purgeExpiredTextAllUsers(env.DB, after(15 * DAY));
+    expect(await row("a")).toMatchObject({ text: "", state: "processed" });
+    expect(await linkKinds("a")).toHaveLength(3);
+    expect(await insertItems(env.DB, U, ACCT, "basecamp", [item("a", { text: "Edited: see acme/site#13", textIsExcerpt: true })])).toMatchObject({ reopened: 1 });
+    expect(await row("a")).toEqual({ text: "Edited: see acme/site#13", text_is_excerpt: 1, text_purged_at: null, state: "open" });
+    expect((await linkKinds("a")).map((l) => l.value)).toContain("acme/site#13");
+  });
+
+  it("leaves the words blank when the reopen lands in a mute rule", async () => {
+    await clearImportedHistoryItems(env.DB, U, ACCT, DONE_AT);
+    await purgeExpiredTextAllUsers(env.DB, after(15 * DAY));
+    await insertItems(env.DB, U, ACCT, "basecamp", [item("origin", { threadKey: "basecamp:1:5:20" })]);
+    await mute(env.DB, U, await idOf("origin"), "thread", after(16 * DAY));
+    expect(await insertItems(env.DB, U, ACCT, "basecamp", [item("a")])).toMatchObject({ skipped: 1, reopened: 0 });
+    expect(await row("a")).toMatchObject({ text: "", state: "processed" });
+    expect((await row("a")).text_purged_at).not.toBeNull();
+  });
+
+  it("runs on the 5-minute cron", async () => {
+    const fifteenDaysAgo = new Date(Date.now() - 15 * DAY).toISOString();
+    await markDone(env.DB, U, await idOf("a"), "tray", fifteenDaysAgo);
+    await worker.scheduled(createScheduledController(), env);
+    expect(await row("a")).toMatchObject({ text: "" });
+  });
+
+  it("puts text_purged_at on the stream's item, null while the words are kept", async () => {
+    await markDone(env.DB, U, await idOf("a"), "tray", DONE_AT);
+    let page = await readEvents(env.DB, U, 0, 10);
+    if (page.gone) throw new Error("gone");
+    expect(page.events[0]!.item).toMatchObject({ text_purged_at: null });
+    expect(page.events[0]!.item.text).not.toBe("");
+    await purgeExpiredTextAllUsers(env.DB, after(15 * DAY));
+    page = await readEvents(env.DB, U, 0, 10);
+    if (page.gone) throw new Error("gone");
+    expect(page.events[0]!.item).toMatchObject({ text: "", text_purged_at: after(15 * DAY) });
   });
 });

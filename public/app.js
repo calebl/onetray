@@ -161,7 +161,9 @@ function bodyFor(it) {
     it.container_id ? el("button", { disabled: pending, onclick: () => muteItem(it, "container") }, `Everything in ${it.container_name || "this project"}`) : null,
   );
   const body = el("div", { class: "body" },
-    el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
+    it.text_purged_at
+      ? el("p", { class: "text" }, it.title, el("span", { class: "words-removed" }, " Its words were removed after it was processed."))
+      : el("p", { class: "text" }, it.text || it.title, it.text_is_excerpt ? el("span", { class: "excerpt-tag" }, "excerpt") : null),
     el("div", { class: "where" }, `${SOURCE_NAME[it.source] || it.source} · ${it.account_label}${it.container_name ? ` · ${it.container_name}` : ""} · ${formatDate(it.created_at)}`),
     el("div", { class: "actions" }, acts),
     deferMenu,
