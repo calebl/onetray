@@ -61,7 +61,7 @@ async function trayWith(items: any[]) {
 
 test("a processed item whose words were removed shows its title, its link and one line saying so, with no preview", async () => {
   const { list, expand } = await trayWith([
-    { ...BASE, id: 1, title: "Re: Launch plan", text: "", text_is_excerpt: 0, text_purged_at: "2026-11-20T00:00:00.000Z" },
+    { ...BASE, id: 1, title: "Re: Launch plan", text: "", text_is_excerpt: 1, text_purged_at: "2026-11-20T00:00:00.000Z" },
   ]);
   const row = text(list.children[0]);
   expect(row).toContain("Re: Launch plan");

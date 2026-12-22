@@ -378,7 +378,7 @@ describe("verbs", () => {
   });
 });
 
-// Intent: ONE-2's decision: an item keeps its message words only while open or deferred and for 14 days after it is processed.
+// Intent: the owner's decision that an item keeps its message words only while open or deferred and for 14 days after it is processed.
 describe("text retention", () => {
   const DONE_AT = "2026-12-01T12:00:00.000Z";
   const DAY = 24 * 60 * 60 * 1000;
@@ -410,7 +410,7 @@ describe("text retention", () => {
     expect((await row("later")).text).not.toBe("");
   });
 
-  it("covers every item already processed on the first run, in more than one chunk, on every source", async () => {
+  it("blanks items already processed, in more than one chunk, on every source", async () => {
     const many = Array.from({ length: 60 }, (_, n) => item(`old:${n}`, { threadKey: `basecamp:1:5:${n}` }));
     await insertItems(env.DB, U, ACCT, "basecamp", many);
     await upsertAccount(env.DB, U, { id: GH_ACCT, source: "github", identityId: "owner", identityName: "Owner", identityEmail: null, label: "owner", hookPath: null });
@@ -419,6 +419,13 @@ describe("text retention", () => {
     expect(await purgeExpiredTextAllUsers(env.DB, after(15 * DAY))).toBe(62);
     const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE text <> '' OR text_purged_at IS NULL").first<{ n: number }>();
     expect(left!.n).toBe(0);
+  });
+
+  it("blanks at most 250 items per run so a large backlog cannot spend the invocation's D1 query budget", async () => {
+    await insertItems(env.DB, U, ACCT, "basecamp", Array.from({ length: 259 }, (_, n) => item(`bulk:${n}`, { threadKey: `basecamp:1:5:${n}` })));
+    await env.DB.prepare("UPDATE items SET state = 'processed', outcome = 'done', processed_at = ?").bind(DONE_AT).run();
+    expect(await purgeExpiredTextAllUsers(env.DB, after(15 * DAY))).toBe(250);
+    expect(await purgeExpiredTextAllUsers(env.DB, after(15 * DAY))).toBe(10);
   });
 
   it("deletes the links drawn from the words and keeps the item's own link", async () => {

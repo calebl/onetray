@@ -548,19 +548,21 @@ export async function takeOAuthState(db: D1Database, userId: string, source: str
 export const TEXT_RETENTION_DAYS = 14;
 const TEXT_RETENTION_MS = TEXT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const PURGE_CHUNK = 25;
+/** Each chunk costs two D1 queries and a Worker invocation on the free plan gets 50, so a run leaves the rest for the next one. */
+const PURGE_MAX_CHUNKS = 10;
 
 /**
  * The cron's retention pass, for every user at once: an item processed more than TEXT_RETENTION_DAYS ago
  * has its words set to '' and `text_purged_at` stamped, and the links drawn from those words are deleted
  * (the item's own link stays, with the references it yields). Titles, authors, containers, the ledger and mute
- * rules are left alone. Each chunk is one transaction, and the whole backlog is cleared in one call, so the first
- * run covers existing rows. The deletes are guarded by this call's stamp, so an item Undone between the read
- * and the write keeps its words and links. Returns how many items were blanked.
+ * rules are left alone. Each chunk is one transaction; a call blanks at most PURGE_MAX_CHUNKS chunks, so a large
+ * backlog (the first run, or a big Clear imported history coming due together) clears over successive cron runs.
+ * The deletes are guarded by this call's stamp, so an item Undone between the read and the write keeps its words and links. Returns how many items were blanked.
  */
 export async function purgeExpiredTextAllUsers(db: D1Database, now = nowIso()): Promise<number> {
   const cutoff = new Date(Date.parse(now) - TEXT_RETENTION_MS).toISOString();
   let total = 0;
-  for (;;) {
+  for (let chunk = 0; chunk < PURGE_MAX_CHUNKS; chunk++) {
     const due = await db
       .prepare("SELECT id, url FROM items WHERE state = 'processed' AND processed_at < ? AND text_purged_at IS NULL ORDER BY id LIMIT ?")
       .bind(cutoff, PURGE_CHUNK)
@@ -588,4 +590,5 @@ export async function purgeExpiredTextAllUsers(db: D1Database, now = nowIso()): 
     // A chunk that blanked nothing would be read again forever.
     if (changed === 0) return total;
   }
+  return total;
 }

@@ -95,14 +95,14 @@ An item keeps its `text` only while it is Open or Deferred and for 14 days after
 (`TEXT_RETENTION_DAYS` in `src/db.ts`); this holds for every source. The pass on the 5-minute cron then sets
 `text` to an empty string and stamps `text_purged_at` on each item processed more than 14 days ago, and
 deletes the `links` rows drawn from the words, keeping the item's own link and the references it yields.
-The first run covers every item already processed. Titles, authors, containers, the ledger and mute rules are left alone.
+Items already processed are covered too, a bounded number per run, the rest on the following runs. Titles, authors, containers, the ledger and mute rules are left alone.
 
 - Undo within the 14 days keeps the words. After they are removed, Undo reopens the item without them,
   and the 14 days start again only when it is processed again.
 - An item its source reopens after its words were removed, including after Clear imported history, gets
   its words back from that read, and its links with them. A reopen that lands in a mute rule stays blank.
 - This is a limit on what onetray keeps, not a wipe: D1 Time Travel keeps earlier database states for
-  30 days, so a removed text can be read from a restore point for that long.
+  7 days on the Workers Free plan this deployment uses (30 days on Workers Paid), so a removed text can be read from a restore point for that long.
 
 ## Verbs and the ledger
 
